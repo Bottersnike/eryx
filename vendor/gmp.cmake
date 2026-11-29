@@ -40,6 +40,11 @@ else()
         "--enable-static"
         "--disable-shared"
         "--with-pic"
+        # Use the same compiler as the main build, and pin the C standard:
+        # GMP 6.3.0's configure probes use K&R-style declarations that are
+        # rejected under GCC 15's default of C23.
+        "CC=${CMAKE_C_COMPILER}"
+        "CFLAGS=-O2 -std=gnu17"
     )
 
     if(GMP_HOST)

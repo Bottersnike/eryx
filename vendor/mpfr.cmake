@@ -45,6 +45,8 @@ else()
         "--disable-shared"
         "--with-pic"
         "--with-gmp=${GMP_INSTALL_DIR}"
+        "CC=${CMAKE_C_COMPILER}"
+        "CFLAGS=-O2 -std=gnu17"
     )
 
     if(MPFR_HOST)
