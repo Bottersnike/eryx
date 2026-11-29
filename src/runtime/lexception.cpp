@@ -26,6 +26,7 @@ extern "C" {
 
 constexpr int RETHROW_MAGIC = -3558;
 static const char* ERYX_PENDING_ERROR_SKIP = "_ERYX_PENDING_ERROR_SKIP";
+static const char* ERYX_CATCH_BLACKLIST = "_ERYX_CATCH_BLACKLIST";
 static std::unordered_map<lua_State*, udataRef*> exceptionRefs;
 static std::mutex exceptionRefsMutex;
 
@@ -109,7 +110,7 @@ static void push_exception_snapshot(lua_State* L, const LuaExceptionSnapshot* sn
         lua_pushlstring(L, f.source.c_str(), f.source.size());
         lua_setfield(L, -2, "source");
         lua_pushlstring(L, f.short_src.c_str(), f.short_src.size());
-        lua_setfield(L, -2, "short_src");
+        lua_setfield(L, -2, "shortSrc");
         lua_pushinteger(L, f.line);
         lua_setfield(L, -2, "line");
         lua_pushlstring(L, f.function.c_str(), f.function.size());
@@ -163,6 +164,70 @@ static int take_pending_error_skip(lua_State* L) {
     lua_pop(L, 1);
 
     return skip;
+}
+
+static void push_catch_blacklist(lua_State* L, int idx) {
+    lua_rawcheckstack(L, 6);
+
+    lua_getfield(L, LUA_REGISTRYINDEX, ERYX_CATCH_BLACKLIST);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_setfield(L, LUA_REGISTRYINDEX, ERYX_CATCH_BLACKLIST);
+        lua_getfield(L, LUA_REGISTRYINDEX, ERYX_CATCH_BLACKLIST);
+    }
+
+    lua_pushthread(L);
+    lua_rawget(L, -2);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushthread(L);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, -4);
+    }
+
+    int stackIdx = lua_gettop(L);
+    int len = (int)lua_objlen(L, stackIdx);
+    if (idx <= 0 || lua_isnoneornil(L, idx)) {
+        lua_pushboolean(L, false);
+    } else {
+        lua_pushvalue(L, idx);
+    }
+    lua_rawseti(L, stackIdx, len + 1);
+    lua_pop(L, 2);
+}
+
+static void pop_catch_blacklist(lua_State* L) {
+    lua_rawcheckstack(L, 4);
+
+    lua_getfield(L, LUA_REGISTRYINDEX, ERYX_CATCH_BLACKLIST);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+
+    lua_pushthread(L);
+    lua_rawget(L, -2);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 2);
+        return;
+    }
+
+    int stackIdx = lua_gettop(L);
+    int len = (int)lua_objlen(L, stackIdx);
+    if (len > 0) {
+        lua_pushnil(L);
+        lua_rawseti(L, stackIdx, len);
+    }
+
+    if (lua_objlen(L, stackIdx) == 0) {
+        lua_pushthread(L);
+        lua_pushnil(L);
+        lua_rawset(L, -4);
+    }
+
+    lua_pop(L, 2);
 }
 
 static void format_exception_into(std::ostringstream& ss, const char* type,
@@ -331,7 +396,7 @@ static int exception_get_traceback(lua_State* L) {
         lua_setfield(L, -2, "source");
 
         lua_pushlstring(L, f.short_src.c_str(), f.short_src.size());
-        lua_setfield(L, -2, "short_src");
+        lua_setfield(L, -2, "shortSrc");
 
         lua_pushinteger(L, f.line);
         lua_setfield(L, -2, "line");
@@ -659,11 +724,137 @@ static bool is_uncatchable_exception(lua_State* L, int idx) {
     LuaException* exception = eryx_get_exception(L, idx);
     if (!exception) return false;
 
-    if (strcmp(exception->type, ETYPE_SYSTEM_EXIT) == 0) {
+    if (strcmp(exception->type, ETYPE_SYSTEM_EXIT) == 0 ||
+        strcmp(exception->type, ETYPE_INTERRUPT) == 0) {
         return true;
     }
 
     return false;
+}
+
+static void eryx_pcallrun(lua_State* L, void* ud);
+
+static void check_catch_blacklist(lua_State* L, int idx) {
+    if (lua_isnoneornil(L, idx)) {
+        return;
+    }
+
+    luaL_checktype(L, idx, LUA_TTABLE);
+
+    int len = (int)lua_objlen(L, idx);
+    for (int i = 1; i <= len; i++) {
+        lua_rawgeti(L, idx, i);
+        if (lua_type(L, -1) != LUA_TSTRING) {
+            luaL_error(L, "exception blacklist entries must be strings");
+        }
+        lua_pop(L, 1);
+    }
+}
+
+static bool exception_type_in_blacklist(lua_State* L, int idx, int blacklistIdx) {
+    lua_rawcheckstack(L, 1);
+
+    LuaException* exception = eryx_get_exception(L, idx);
+    if (!exception || !exception->type) {
+        return false;
+    }
+
+    int len = (int)lua_objlen(L, blacklistIdx);
+    for (int i = 1; i <= len; i++) {
+        lua_rawgeti(L, blacklistIdx, i);
+        const char* type = lua_tostring(L, -1);
+        bool matches = type && strcmp(type, exception->type) == 0;
+        lua_pop(L, 1);
+        if (matches) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool should_rethrow_from_catch(lua_State* L, int idx) {
+    lua_rawcheckstack(L, 4);
+
+    idx = lua_absindex(L, idx);
+
+    lua_getfield(L, LUA_REGISTRYINDEX, ERYX_CATCH_BLACKLIST);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return is_uncatchable_exception(L, idx);
+    }
+
+    lua_pushthread(L);
+    lua_rawget(L, -2);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 2);
+        return is_uncatchable_exception(L, idx);
+    }
+
+    int stackIdx = lua_gettop(L);
+    int len = (int)lua_objlen(L, stackIdx);
+    if (len == 0) {
+        lua_pop(L, 2);
+        return is_uncatchable_exception(L, idx);
+    }
+
+    lua_rawgeti(L, stackIdx, len);
+    bool rethrow = lua_istable(L, -1) ? exception_type_in_blacklist(L, idx, lua_gettop(L))
+                                      : is_uncatchable_exception(L, idx);
+    lua_pop(L, 3);
+    return rethrow;
+}
+
+static int eryx_catch_finish(lua_State* L, int status) {
+    if (status == 0) {
+        pop_catch_blacklist(L);
+        lua_rawcheckstack(L, 1);
+        lua_pushboolean(L, true);
+        lua_insert(L, 1);
+        return lua_gettop(L);
+    }
+
+    eryx_coerce_to_exception(L);
+
+    if (should_rethrow_from_catch(L, -1)) {
+        pop_catch_blacklist(L);
+        lua_error(L);
+        return 0;
+    }
+
+    pop_catch_blacklist(L);
+    lua_rawcheckstack(L, 1);
+    lua_pushboolean(L, false);
+    lua_insert(L, -2);
+    return 2;
+}
+
+static int eryx_catch_cont(lua_State* L, int status) { return eryx_catch_finish(L, status); }
+
+ERYX_API int eryx_exception_catch(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+
+    if (lua_gettop(L) >= 2) {
+        check_catch_blacklist(L, 2);
+        push_catch_blacklist(L, 2);
+        lua_remove(L, 2);
+    } else {
+        push_catch_blacklist(L, 0);
+    }
+
+    StkId func = L->base;
+    L->ci->flags |= LUA_CALLINFO_HANDLE;
+
+    int status = luaD_pcall(L, eryx_pcallrun, func, savestack(L, func), 0);
+    expandstacklimit(L, L->top);
+
+    if (status == 0 && isyielded(L)) return C_CALL_YIELD;
+
+    return eryx_catch_finish(L, status);
+}
+
+ERYX_API void eryx_exception_push_catch(lua_State* L) {
+    lua_pushcclosurek(L, eryx_exception_catch, "catch", 0, eryx_catch_cont);
 }
 // ---------------------------------------------------------------------------
 // Yieldable pcall / xpcall that also rethrow uncatchable exceptions.

@@ -681,6 +681,41 @@ static void dbg_store_session_on_lua(lua_State* L, DebugSession* session) {
     lua_callbacks(L)->userdata = session;
 }
 
+static void dbg_pause_on_hook(lua_State* L, const char* reason);
+
+static void dbg_vm_interrupt(lua_State* L, int gc, void* userdata) {
+    if (gc >= 0) return;
+    auto* session = static_cast<DebugSession*>(userdata);
+    if (!session) return;
+
+    if (session->pauseRequest.load() == DebugPauseRequest::Manual &&
+        dbg_current_frame_is_source_backed(L)) {
+        DebugPauseRequest expected = DebugPauseRequest::Manual;
+        if (session->pauseRequest.compare_exchange_strong(expected, DebugPauseRequest::None)) {
+            dbg_pause_on_hook(L, "manual");
+            return;
+        }
+    }
+
+    if (session->pauseRequest.load() == DebugPauseRequest::Pause &&
+        dbg_current_frame_is_source_backed(L)) {
+        bool matchesTarget = true;
+        int targetThreadId = session->pauseTargetThreadId.load();
+        if (targetThreadId != 0) {
+            std::lock_guard lock(session->mutex);
+            matchesTarget = dbg_note_thread_locked(*session, L) == targetThreadId;
+        }
+        if (matchesTarget &&
+            session->pauseRequest.exchange(DebugPauseRequest::None) == DebugPauseRequest::Pause) {
+            dbg_pause_on_hook(L, "pause");
+            return;
+        }
+    }
+
+    std::lock_guard lock(session->mutex);
+    dbg_apply_all_breakpoints_locked(L, *session);
+}
+
 static void dbg_pause_on_hook(lua_State* L, const char* reason) {
     DebugSession* session = dbg_session_from_lua(L);
     if (!session) return;
@@ -1617,38 +1652,7 @@ static EryxRuntimeHookResult dbg_runtime_after_init(EryxRuntimeHost* host, void*
         dbg_breakpoint_hook(L, ar);
     };
     lua_callbacks(host->GL)->debugstep = [](lua_State* L, lua_Debug* ar) { dbg_step_hook(L, ar); };
-    lua_callbacks(host->GL)->interrupt = [](lua_State* L, int gc) {
-        if (gc >= 0) return;
-        DebugSession* session = dbg_session_from_lua(L);
-        if (!session) return;
-
-        if (session->pauseRequest.load() == DebugPauseRequest::Manual &&
-            dbg_current_frame_is_source_backed(L)) {
-            DebugPauseRequest expected = DebugPauseRequest::Manual;
-            if (session->pauseRequest.compare_exchange_strong(expected, DebugPauseRequest::None)) {
-                dbg_pause_on_hook(L, "manual");
-                return;
-            }
-        }
-
-        if (session->pauseRequest.load() == DebugPauseRequest::Pause &&
-            dbg_current_frame_is_source_backed(L)) {
-            bool matchesTarget = true;
-            int targetThreadId = session->pauseTargetThreadId.load();
-            if (targetThreadId != 0) {
-                std::lock_guard lock(session->mutex);
-                matchesTarget = dbg_note_thread_locked(*session, L) == targetThreadId;
-            }
-            if (matchesTarget && session->pauseRequest.exchange(DebugPauseRequest::None) ==
-                                     DebugPauseRequest::Pause) {
-                dbg_pause_on_hook(L, "pause");
-                return;
-            }
-        }
-
-        std::lock_guard lock(session->mutex);
-        dbg_apply_all_breakpoints_locked(L, *session);
-    };
+    eryx_runtime_set_vm_interrupt_callback(host->rt, dbg_vm_interrupt, session, true);
 
     return EryxRuntimeHookResult::Continue;
 }

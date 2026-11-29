@@ -46,14 +46,25 @@ export type CheckOptions = {
 	mode: ("strict" | "nonstrict" | "nocheck")?,
 	--- If true, the result includes an `annotated` field with the source rewritten to include inferred type annotations.
 	annotate: boolean?,
+	--- If true (default), include type errors from required modules. Set false when checking each file in a directory.
+	accumulateNested: boolean?,
 	--- Additional `.d.luau`-style definition sources to load before type checking.
 	definitions: { DefinitionSource }?,
 	--- Absolute path of the source file. Enables `require()` resolution and `.luaurc` discovery.
 	filePath: string?,
 	--- Solver version. `"new"` enables the new constraint-based solver; `"old"` uses the legacy solver.
 	solver: ("new" | "old")?,
-	--- Luau fast-flag overrides applied after the default flag set. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
+}
+
+export type WorkspaceOptions = {
+	--- Type-checking strictness. `"strict"` enables full checking, `"nonstrict"` (default) is lenient, `"nocheck"` disables checking.
+	mode: ("strict" | "nonstrict" | "nocheck")?,
+	--- Additional `.d.luau`-style definition sources to load into the workspace before type checking.
+	definitions: { DefinitionSource }?,
+	--- Solver version. `"new"` enables the new constraint-based solver; `"old"` uses the legacy solver.
+	solver: ("new" | "old")?,
+	--- If true, workspace checks retain full type graph state by default.
+	retainFullTypeGraphs: boolean?,
 }
 
 export type TypeErrorInfo = {
@@ -143,8 +154,6 @@ export type TypeAtOptions = {
 	detailed: boolean?,
 	--- Solver version. `"new"` enables the new constraint-based solver; `"old"` uses the legacy solver.
 	solver: ("new" | "old")?,
-	--- Luau fast-flag overrides applied after the default flag set. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
 }
 
 export type ModuleTypeOptions = {
@@ -158,8 +167,6 @@ export type ModuleTypeOptions = {
 	detailed: boolean?,
 	--- Solver version. `"new"` enables the new constraint-based solver; `"old"` uses the legacy solver.
 	solver: ("new" | "old")?,
-	--- Luau fast-flag overrides applied after the default flag set. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
 }
 
 export type AutocompleteOptions = {
@@ -173,8 +180,6 @@ export type AutocompleteOptions = {
 	detailed: boolean?,
 	--- Solver version. `"new"` enables the new constraint-based solver; `"old"` uses the legacy solver.
 	solver: ("new" | "old")?,
-	--- Luau fast-flag overrides applied after the default flag set. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
 }
 
 export type AutocompleteEntry = {
@@ -194,6 +199,8 @@ export type AutocompleteEntry = {
 	typeDetail: AnalysisTypeDetail?,
 	--- Whether this entry is marked deprecated.
 	deprecated: boolean?,
+	--- Documentation symbol associated with this completion entry, when Luau provides one.
+	documentationSymbol: string?,
 	--- Whether the entry's type matches what is expected at the cursor position.
 	typeCorrect: ("Correct" | "CorrectFunctionResult")?,
 	--- Suggested text to insert. Falls back to the completion name when absent.
@@ -207,6 +214,304 @@ export type AutocompleteResult = {
 	context: "Expression" | "Statement" | "Property" | "Type" | "Keyword" | "String" | "Unknown",
 	--- Map of completion name to its entry details.
 	entries: { [string]: AutocompleteEntry },
+}
+
+export type WorkspaceStats = {
+	files: number,
+	lines: number,
+	filesStrict: number,
+	filesNonstrict: number,
+	typesAllocated: number,
+	typePacksAllocated: number,
+	boolSingletonsMinted: number,
+	strSingletonsMinted: number,
+	uniqueStrSingletonsMinted: number,
+	timeRead: number,
+	timeParse: number,
+	timeCheck: number,
+	timeLint: number,
+	dynamicConstraintsCreated: number,
+}
+
+export type WorkspaceModuleInfo = {
+	--- Canonical module name used by Luau Frontend.
+	moduleName: string,
+	--- Human-readable module name returned by the resolver, when available.
+	humanReadableName: string?,
+	--- True when this module's source is supplied by the workspace overlay.
+	managed: boolean,
+	--- True when the Frontend currently has a cached parsed SourceModule.
+	parsed: boolean,
+	--- True when the normal checked module graph is stale or missing.
+	dirty: boolean,
+	--- True when the autocomplete checked module graph is stale or missing.
+	autocompleteDirty: boolean,
+	--- True when normal dependencies are currently valid.
+	dependenciesValid: boolean,
+	--- True when autocomplete dependencies are currently valid.
+	autocompleteDependenciesValid: boolean,
+	--- Modules required by this module after parsing.
+	dependencies: { string },
+	--- Known modules that depend on this module after parsing/checking.
+	dependents: { string },
+}
+
+export type WorkspaceParseResult = {
+	ok: boolean,
+	error: string?,
+	moduleName: string?,
+	module: WorkspaceModuleInfo?,
+	stats: WorkspaceStats?,
+}
+
+export type WorkspaceParseManyResult = {
+	ok: boolean,
+	error: string?,
+	modules: { string }?,
+	stats: WorkspaceStats?,
+}
+
+export type WorkspaceTarget = {
+	moduleName: string,
+	humanReadableName: string?,
+	location: Location,
+}
+
+export type WorkspaceDefinitionPackage = {
+	name: string,
+	size: number,
+	loaded: boolean,
+}
+
+export type WorkspaceSymbolInfo = {
+	kind: "binding" | "local" | "expression" | "type",
+	name: string?,
+	target: WorkspaceTarget,
+	type: string?,
+	typeDetail: AnalysisTypeDetail?,
+	documentationSymbol: string?,
+}
+
+export type WorkspaceHoverInfo = {
+	type: TypeAtResult?,
+	location: Location?,
+	documentationSymbol: string?,
+}
+
+export type WorkspaceRequireInfo = {
+	moduleName: string,
+	humanReadableName: string?,
+	requireLocation: Location,
+}
+
+export type WorkspaceRenameInfo = {
+	canRename: boolean,
+	name: string,
+	range: Location?,
+	global: boolean,
+}
+
+export type WorkspaceSignatureParameter = {
+	name: string?,
+	location: Location?,
+}
+
+export type WorkspaceSignature = {
+	label: string,
+	parameters: { WorkspaceSignatureParameter },
+	definitionModuleName: string?,
+	definitionLocation: Location?,
+	typeDetail: AnalysisTypeDetail?,
+}
+
+export type WorkspaceSignatureHelp = {
+	activeParameter: number,
+	callLocation: Location,
+	signatures: { WorkspaceSignature },
+}
+
+export type WorkspaceInlayHint = {
+	position: { line: number, column: number },
+	kind: "Type" | "Parameter",
+	label: string,
+}
+
+export type WorkspaceInlayHintFact = WorkspaceInlayHint & {
+	source: "local" | "functionParameter" | "functionReturn" | "callParameter",
+	name: string?,
+	type: string?,
+	annotated: boolean?,
+	parameterName: string?,
+	argumentName: string?,
+	redundant: boolean?,
+}
+
+export type WorkspaceSemanticToken = {
+	location: Location,
+	type: string,
+	name: string?,
+	modifiers: { string }?,
+}
+
+export type WorkspaceRequireGraph = {
+	nodes: { string },
+	edges: { { from: string, to: string } },
+}
+
+export type WorkspaceComment = {
+	type: "line" | "block" | "broken" | "unknown",
+	location: Location,
+}
+
+export type WorkspaceHotComment = {
+	header: boolean,
+	content: string,
+	location: Location,
+}
+
+export type WorkspaceComments = {
+	comments: { WorkspaceComment },
+	hotcomments: { WorkspaceHotComment },
+}
+
+export type AnalysisWorkspace = {
+	--- Returns the canonical module name the analysis workspace uses for a file path.
+	moduleName: (self: AnalysisWorkspace, filePath: PathLike) -> string,
+	--- Converts a canonical module name back to the resolver's human-readable path when available.
+	modulePath: (self: AnalysisWorkspace, moduleName: string) -> string,
+	--- Sets an in-memory source overlay for a file. The resolver will prefer this over disk until cleared.
+	setSource: (self: AnalysisWorkspace, filePath: PathLike, source: string) -> { string },
+	--- Removes an in-memory source overlay for a file, returning resolution to disk reads.
+	clearSource: (self: AnalysisWorkspace, filePath: PathLike) -> { string },
+	--- Parses a file into the Frontend workspace graph without type checking.
+	parseFile: (self: AnalysisWorkspace, filePath: PathLike) -> WorkspaceParseResult,
+	--- Parses files into the Frontend workspace graph without type checking.
+	parseFiles: (self: AnalysisWorkspace, filePaths: { PathLike }) -> WorkspaceParseManyResult,
+	--- Returns cached Frontend graph/status information for a module.
+	moduleInfo: (self: AnalysisWorkspace, filePath: PathLike) -> WorkspaceModuleInfo,
+	--- Returns the modules currently known to the workspace through parsing, checking, overlays, or dirtying.
+	knownModules: (self: AnalysisWorkspace) -> { string },
+	--- Returns modules required by a parsed module.
+	dependencies: (self: AnalysisWorkspace, filePath: PathLike) -> { string },
+	--- Returns known modules that depend on a parsed module.
+	dependents: (self: AnalysisWorkspace, filePath: PathLike) -> { string },
+	--- Returns cumulative Frontend timing/allocation statistics.
+	stats: (self: AnalysisWorkspace) -> WorkspaceStats,
+	--- Clears cumulative Frontend statistics.
+	clearStats: (self: AnalysisWorkspace) -> (),
+	--- Rebuilds the internal Frontend with updated mode/solver while preserving source overlays and loaded definitions.
+	reconfigure: (self: AnalysisWorkspace, options: WorkspaceOptions?) -> (),
+	--- Adds declaration sources to the workspace globals.
+	loadDefinitions: (self: AnalysisWorkspace, definitions: { DefinitionSource }) -> (),
+	--- Replaces declaration sources and rebuilds the workspace Frontend.
+	replaceDefinitions: (self: AnalysisWorkspace, definitions: { DefinitionSource }) -> (),
+	--- Returns declaration package names currently owned by the workspace.
+	definitionPackages: (self: AnalysisWorkspace) -> { WorkspaceDefinitionPackage },
+	--- Cancels currently active native analysis, when one is running.
+	cancelActive: (self: AnalysisWorkspace) -> boolean,
+	--- Type-checks a filesystem file using the workspace's shared Luau Frontend.
+	checkFile: (self: AnalysisWorkspace, filePath: PathLike, options: CheckOptions?) -> CheckResult,
+	--- Infers the type at a specific position in a filesystem file using cached workspace state when available.
+	typeAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: TypeAtOptions?
+	) -> (string | TypeAtResult)?,
+	--- Returns the inferred return type pack for a filesystem module using cached workspace state when available.
+	typeofModule: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		options: ModuleTypeOptions?
+	) -> (string | ModuleTypeResult)?,
+	--- Computes autocompletion entries using cached workspace state when available.
+	autocomplete: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: AutocompleteOptions?
+	) -> AutocompleteResult,
+	--- Completion query with the richer default shape expected by editor integrations.
+	completionInfo: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: AutocompleteOptions?
+	) -> AutocompleteResult,
+	--- Returns a typed symbol summary at a source position.
+	symbolAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: { forAutocomplete: boolean? }?
+	) -> WorkspaceSymbolInfo?,
+	--- Returns hover-oriented type/docs/location metadata at a source position.
+	hoverInfo: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: { forAutocomplete: boolean? }?
+	) -> WorkspaceHoverInfo?,
+	--- Returns definition targets at a source position.
+	definitionAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: { typeDefinition: boolean? }?
+	) -> { WorkspaceTarget },
+	--- Returns type-definition targets at a source position.
+	typeDefinitionAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number
+	) -> { WorkspaceTarget },
+	--- Resolves the require call at a source position.
+	resolveRequireAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number
+	) -> WorkspaceRequireInfo?,
+	--- Returns references for a local/global/type symbol in the current parsed module.
+	referencesAt: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number,
+		options: { includeDeclaration: boolean? }?
+	) -> { WorkspaceTarget },
+	--- Returns rename eligibility and replacement range metadata at a source position.
+	renameInfo: (self: AnalysisWorkspace, filePath: PathLike, line: number, column: number) -> WorkspaceRenameInfo?,
+	--- Returns function-call signature metadata at a source position.
+	signatureHelp: (
+		self: AnalysisWorkspace,
+		filePath: PathLike,
+		line: number,
+		column: number
+	) -> WorkspaceSignatureHelp?,
+	--- Returns type-oriented inlay hints for a checked module.
+	inlayHints: (self: AnalysisWorkspace, filePath: PathLike) -> { WorkspaceInlayHint },
+	--- Returns raw inlay-hint facts for a checked module; consumers decide display policy.
+	inlayHintFacts: (self: AnalysisWorkspace, filePath: PathLike) -> { WorkspaceInlayHintFact },
+	--- Returns semantic token source ranges and classifications for a checked module.
+	semanticTokens: (self: AnalysisWorkspace, filePath: PathLike) -> { WorkspaceSemanticToken },
+	--- Returns the known require graph, or the outgoing graph from a root module when supplied.
+	requireGraph: (self: AnalysisWorkspace, rootFilePath: PathLike?) -> WorkspaceRequireGraph,
+	--- Returns comments and Luau hotcomments from the parsed Frontend source module.
+	comments: (self: AnalysisWorkspace, filePath: PathLike) -> WorkspaceComments,
+	--- Marks a file and its known dependents stale in the workspace cache. Returns the module names Luau marked dirty.
+	markDirty: (self: AnalysisWorkspace, filePath: PathLike) -> { string },
+	--- Marks every file this workspace has seen stale. Returns the module names Luau marked dirty.
+	markAllDirty: (self: AnalysisWorkspace) -> { string },
+	--- Clears cached `.luaurc`/`.config.luau` resolution. Pass true to also mark every seen file stale.
+	clearConfigCache: (self: AnalysisWorkspace, markAllDirty: boolean?) -> { string }?,
 }
 
 export type LuauConfigAlias = {
@@ -266,6 +571,29 @@ local analysis = {}
 ]=]
 function analysis.check(source: string, options: CheckOptions?): CheckResult
 	return native.check(source, options)
+end
+
+--[=[
+	Creates a reusable Luau analysis workspace.
+
+	The workspace owns a single Luau `Frontend`, resolver/config adapter,
+	selected solver mode, globals, and loaded declaration files. Use it
+	for repeated file analysis so module and typechecking caches survive across
+	files. Long-lived tools can set in-memory source overlays before parsing or
+	checking; syntax/CST inspection remains the responsibility of
+	`@eryx/luau/ast`.
+
+	```luau
+	local workspace = analysis.createWorkspace({ mode = "strict", solver = "new" })
+	local result = workspace:checkFile("src/main.luau")
+	local ty = workspace:typeAt("src/main.luau", 10, 5)
+	```
+
+	@param options Workspace type-checking options.
+	@return AnalysisWorkspace -- Reusable analysis workspace.
+]=]
+function analysis.createWorkspace(options: WorkspaceOptions?): AnalysisWorkspace
+	return native.createWorkspace(options)
 end
 
 --[=[

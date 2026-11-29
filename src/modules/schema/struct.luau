@@ -54,6 +54,9 @@ type function mergeTables(first: type, second: type): type -- (T={}, U={}) -> T+
 end
 
 type function extractTableSchema(ty: type): type -- (Schema<T={}>) -> (T)
+	if ty:is("union") then
+		ty = ty:components()[1]
+	end
 	if ty:is("intersection") then
 		ty = ty:components()[1]
 	end
@@ -454,7 +457,11 @@ end
 	@param second Right/extension table schema whose fields are merged in.
 	@return A merged table schema.
 ]=]
-function schema.extend<T, U>(first: TableSchema<T>, second: U): TableSchema<mergeTables<T, extractTableSchema<U>>>
+-- function schema.extend<T, U>(first: TableSchema<T>, second: U): TableSchema<mergeTables<T, extractTableSchema<U>>>
+function schema.extend<T, U>(
+	first: T & TableSchema<any>,
+	second: U & TableSchema<any>
+): TableSchema<mergeTables<extractTableSchema<T>, extractTableSchema<U>>>
 	local first_ = first :: t.Schema<any>
 	local second_ = second :: t.Schema<any>
 

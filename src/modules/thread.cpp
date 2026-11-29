@@ -1102,24 +1102,26 @@ static EryxRuntimeHookResult thread_runtime_after_init(EryxRuntimeHost* host, vo
         shared->childRuntime = host->rt;
     }
 
-    lua_callbacks(host->GL)->userdata = shared;
-    lua_callbacks(host->GL)->interrupt = [](lua_State* L, int gc) {
-        if (gc >= 0) return;
+    eryx_runtime_set_vm_interrupt_callback(
+        host->rt,
+        [](lua_State* L, int gc, void* userdata) {
+            if (gc >= 0) return;
 
-        auto* shared = static_cast<ThreadShared*>(lua_callbacks(L)->userdata);
-        if (!shared) return;
+            auto* shared = static_cast<ThreadShared*>(userdata);
+            if (!shared) return;
 
-        bool shouldInterrupt = false;
-        {
-            std::lock_guard lock(shared->mutex);
-            shouldInterrupt = shared->killRequested || shared->interruptRequested;
-        }
+            bool shouldInterrupt = false;
+            {
+                std::lock_guard lock(shared->mutex);
+                shouldInterrupt = shared->killRequested || shared->interruptRequested;
+            }
 
-        if (!shouldInterrupt) return;
+            if (!shouldInterrupt) return;
 
-        eryx_exception_push_keyboard_interrupt(L);
-        lua_error(L);
-    };
+            eryx_exception_push_keyboard_interrupt(L);
+            lua_error(L);
+        },
+        shared, true);
 
     std::shared_ptr<ThreadShared> sharedRef = shared->shared_from_this();
     uv_async_t* childAsync = new uv_async_t;

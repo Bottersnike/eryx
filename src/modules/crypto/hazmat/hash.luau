@@ -15,13 +15,10 @@
 	```
 ]=]
 
-local _h = require("@eryx/crypto/hazmat/_crypto").hash
+local _crypto = require("@eryx/crypto/hazmat/_crypto")
+-- local _h = require("@eryx/crypto/hazmat/_crypto").hash
 
-export type Context = setmetatable<{}, { __index: {
-	update: (self: Context, data: buffer) -> (),
-	final: (self: Context) -> buffer,
-	close: (self: Context) -> (),
-} }>
+export type Context = _crypto.HashContext
 
 local hash = {}
 
@@ -35,8 +32,8 @@ local hash = {}
 	@param algorithm Hash algorithm name.
 	@return Context -- Streaming hash context.
 ]=]
-function hash.new(algorithm: string): Context
-	return _h.new(algorithm)
+function hash.new(algorithm: string): _crypto.HashContext
+	return _crypto.hash.new(algorithm)
 end
 
 return table.freeze(hash)

@@ -17,19 +17,23 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "Luau/AstQuery.h"
 #include "Luau/Autocomplete.h"
 #include "Luau/AutocompleteTypes.h"
 #include "Luau/BuiltinDefinitions.h"
 #include "Luau/BytecodeUtils.h"
+#include "Luau/Cancellation.h"
 #include "Luau/Common.h"
 #include "Luau/Config.h"
 #include "Luau/Error.h"
@@ -37,6 +41,8 @@
 #include "Luau/ModuleResolver.h"
 #include "Luau/Parser.h"
 #include "Luau/PrettyPrinter.h"
+#include "Luau/Scope.h"
+#include "Luau/Symbol.h"
 #include "Luau/ToString.h"
 #include "Luau/Type.h"
 #include "Luau/TypeAttach.h"
@@ -61,9 +67,26 @@ extern "C" {
 // CLI args offset – default 1 (skip just the exe name)
 static volatile std::sig_atomic_t g_process_interrupt_requested = 0;
 static std::atomic<uv_async_t*> g_process_interrupt_async{ nullptr };
+static std::atomic_bool g_interrupt_requested_hint{ false };
+static std::atomic<unsigned int> g_runtime_interrupt_pending_count{ 0 };
+static std::atomic<EryxRuntime*> g_process_interrupt_runtime{ nullptr };
+static std::atomic<Luau::FrontendCancellationToken*> g_active_analysis_cancellation_token{
+    nullptr
+};
+
+static void eryx_vm_interrupt_dispatch(lua_State* L, int gc);
+static void eryx_runtime_arm_interrupt(EryxRuntime* rt);
 
 ERYX_API void eryx_request_process_interrupt() {
     g_process_interrupt_requested = 1;
+    g_interrupt_requested_hint.store(true, std::memory_order_relaxed);
+    eryx_runtime_arm_interrupt(g_process_interrupt_runtime.load(std::memory_order_acquire));
+
+    Luau::FrontendCancellationToken* token =
+        g_active_analysis_cancellation_token.load(std::memory_order_acquire);
+    if (token) {
+        token->cancel();
+    }
 
 #ifdef _WIN32
     uv_async_t* async = g_process_interrupt_async.load(std::memory_order_acquire);
@@ -82,6 +105,79 @@ static bool eryx_consume_process_interrupt() {
     return true;
 }
 
+static void eryx_refresh_interrupt_requested_hint() {
+    g_interrupt_requested_hint.store(
+        g_process_interrupt_requested ||
+            g_runtime_interrupt_pending_count.load(std::memory_order_relaxed) != 0,
+        std::memory_order_relaxed);
+}
+
+static void eryx_runtime_arm_interrupt(EryxRuntime* rt) {
+    if (!rt || !rt->GL) {
+        return;
+    }
+
+    lua_Callbacks* callbacks = lua_callbacks(rt->GL);
+    if (!callbacks->interrupt) {
+        callbacks->interrupt = eryx_vm_interrupt_dispatch;
+    }
+}
+
+ERYX_API void eryx_runtime_disarm_interrupt(EryxRuntime* rt) {
+    if (!rt || !rt->GL) {
+        return;
+    }
+
+    if (g_process_interrupt_requested || rt->interruptRequested.load(std::memory_order_relaxed) ||
+        rt->vmInterruptAlwaysArmed) {
+        return;
+    }
+
+    lua_Callbacks* callbacks = lua_callbacks(rt->GL);
+    if (callbacks->interrupt == eryx_vm_interrupt_dispatch) {
+        callbacks->interrupt = nullptr;
+    }
+}
+
+ERYX_API void eryx_runtime_set_vm_interrupt_callback(EryxRuntime* rt, EryxVmInterruptCallback cb,
+                                                     void* ctx, bool alwaysArmed) {
+    if (!rt || !rt->GL) {
+        return;
+    }
+
+    rt->vmInterruptCallback = cb;
+    rt->vmInterruptContext = ctx;
+    rt->vmInterruptAlwaysArmed = cb && alwaysArmed;
+
+    if (rt->vmInterruptAlwaysArmed) {
+        eryx_runtime_arm_interrupt(rt);
+    } else {
+        eryx_runtime_disarm_interrupt(rt);
+    }
+}
+
+static void eryx_request_runtime_interrupt(EryxRuntime* rt) {
+    if (!rt) {
+        return;
+    }
+
+    bool expected = false;
+    if (rt->interruptRequested.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        g_runtime_interrupt_pending_count.fetch_add(1, std::memory_order_relaxed);
+        g_interrupt_requested_hint.store(true, std::memory_order_relaxed);
+        eryx_runtime_arm_interrupt(rt);
+    }
+}
+
+static bool eryx_consume_requested_runtime_interrupt(EryxRuntime* rt) {
+    if (!rt || !rt->interruptRequested.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    g_runtime_interrupt_pending_count.fetch_sub(1, std::memory_order_relaxed);
+    return true;
+}
+
 static bool eryx_consume_runtime_interrupt(lua_State* L) {
     if (!L) {
         return false;
@@ -89,26 +185,37 @@ static bool eryx_consume_runtime_interrupt(lua_State* L) {
 
     EryxRuntime* rt = (EryxRuntime*)lua_getthreaddata(lua_mainthread(L));
     if (eryx_consume_process_interrupt()) {
-        if (rt) {
-            rt->interruptRequested.store(false);
-        }
+        eryx_consume_requested_runtime_interrupt(rt);
+        eryx_refresh_interrupt_requested_hint();
         return true;
     }
 
-    return rt && rt->interruptRequested.exchange(false);
+    bool consumed = eryx_consume_requested_runtime_interrupt(rt);
+    eryx_refresh_interrupt_requested_hint();
+    return consumed;
 }
 
-static void eryx_default_interrupt_callback(lua_State* L, int gc) {
+static void eryx_vm_interrupt_dispatch(lua_State* L, int gc) {
     if (gc >= 0) {
         return;
     }
 
-    if (!eryx_consume_runtime_interrupt(L)) {
+    EryxRuntime* rt = (EryxRuntime*)lua_getthreaddata(lua_mainthread(L));
+
+    if (g_interrupt_requested_hint.load(std::memory_order_relaxed) &&
+        eryx_consume_runtime_interrupt(L)) {
+        eryx_runtime_disarm_interrupt(rt);
+        eryx_exception_push_keyboard_interrupt(L);
+        lua_error(L);
+    }
+
+    if (rt && rt->vmInterruptCallback) {
+        rt->vmInterruptCallback(L, gc, rt->vmInterruptContext);
+        eryx_runtime_disarm_interrupt(rt);
         return;
     }
 
-    eryx_exception_push_keyboard_interrupt(L);
-    lua_error(L);
+    eryx_runtime_disarm_interrupt(rt);
 }
 
 ERYX_API bool lua_codegen_isSupported() { return Luau::CodeGen::isSupported(); }
@@ -739,7 +846,7 @@ static void eryx_close_timer_handle(uv_timer_t* timer) {
 
     uv_timer_stop(timer);
     uv_close((uv_handle_t*)timer, [](uv_handle_t* h) {
-        delete (char*)h->data;
+        ::operator delete(h->data);
         delete (uv_timer_t*)h;
     });
 }
@@ -763,7 +870,12 @@ ERYX_API EryxRuntime* eryx_setup_runtime(uv_loop_t* loop, lua_State* GL) {
     rt->sigint = nullptr;
     rt->interruptAsync = nullptr;
     rt->interruptRequested.store(false);
-    lua_callbacks(GL)->interrupt = eryx_default_interrupt_callback;
+    rt->vmInterruptCallback = nullptr;
+    rt->vmInterruptContext = nullptr;
+    rt->vmInterruptAlwaysArmed = false;
+    lua_callbacks(GL)->interrupt = nullptr;
+    rt->previousProcessInterruptRuntime =
+        g_process_interrupt_runtime.exchange(rt, std::memory_order_acq_rel);
 
     if (loop) {
         uv_async_t* async = new uv_async_t;
@@ -823,7 +935,11 @@ ERYX_API bool eryx_cancel_thread(EryxRuntime* rt, lua_State* GL, lua_State* targ
 ERYX_API void eryx_interrupt_runtime(EryxRuntime* rt) {
     if (!rt) return;
 
-    rt->interruptRequested.store(true);
+    eryx_request_runtime_interrupt(rt);
+    if (Luau::FrontendCancellationToken* token =
+            g_active_analysis_cancellation_token.load(std::memory_order_acquire)) {
+        token->cancel();
+    }
 
     // Stop and close any pending timers, and queue their threads with an error
     for (auto it = rt->pendingTimers.begin(); it != rt->pendingTimers.end();) {
@@ -877,6 +993,14 @@ ERYX_API void eryx_interrupt_runtime(EryxRuntime* rt) {
 ERYX_API void eryx_shutdown_runtime(EryxRuntime* rt) {
     if (!rt) return;
 
+    eryx_consume_requested_runtime_interrupt(rt);
+    eryx_runtime_disarm_interrupt(rt);
+
+    auto callbacks = rt->interruptCallbacks;
+    for (auto& cb : callbacks) {
+        if (cb.first) cb.first(rt, cb.second);
+    }
+
     for (auto it = rt->pendingTimers.begin(); it != rt->pendingTimers.end(); ++it) {
         if (rt->GL) {
             lua_unref(rt->GL, it->first);
@@ -905,6 +1029,11 @@ ERYX_API void eryx_shutdown_runtime(EryxRuntime* rt) {
         eryx_close_async_handle(rt->interruptAsync);
         rt->interruptAsync = nullptr;
     }
+
+    EryxRuntime* expectedRuntime = rt;
+    g_process_interrupt_runtime.compare_exchange_strong(
+        expectedRuntime, rt->previousProcessInterruptRuntime, std::memory_order_acq_rel);
+    rt->previousProcessInterruptRuntime = nullptr;
 }
 
 static void analysis_push_position(lua_State* L, const Luau::Position& pos) {
@@ -967,6 +1096,46 @@ static void analysis_apply_new_solver_flags() {
     analysis_set_fastint("LuauSubtypingIterationLimit", 1500);
 }
 
+struct AnalysisCancellationScope {
+    std::shared_ptr<Luau::FrontendCancellationToken> token;
+    Luau::FrontendCancellationToken* previous = nullptr;
+
+    AnalysisCancellationScope() : token(std::make_shared<Luau::FrontendCancellationToken>()) {
+        token->cancelled.store(false);
+        previous =
+            g_active_analysis_cancellation_token.exchange(token.get(), std::memory_order_acq_rel);
+        if (g_process_interrupt_requested) {
+            token->cancel();
+        }
+    }
+
+    ~AnalysisCancellationScope() { reset(); }
+
+    void reset() {
+        if (!token) return;
+
+        Luau::FrontendCancellationToken* expected = token.get();
+        if (!g_active_analysis_cancellation_token.compare_exchange_strong(
+                expected, previous, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            g_active_analysis_cancellation_token.store(previous, std::memory_order_release);
+        }
+        token.reset();
+        previous = nullptr;
+    }
+
+    void apply(Luau::FrontendOptions& options) const { options.cancellationToken = token; }
+    bool requested() const { return token && token->requested(); }
+};
+
+static void analysis_throw_if_cancelled(lua_State* L, AnalysisCancellationScope& cancellation) {
+    if (!cancellation.requested()) return;
+
+    (void)eryx_consume_runtime_interrupt(L);
+    cancellation.reset();
+    eryx_exception_push_keyboard_interrupt(L);
+    lua_error(L);
+}
+
 static void analysis_push_internal_error(lua_State* L, const char* message) {
     lua_createtable(L, 0, 3);
     lua_pushstring(L, message);
@@ -981,6 +1150,32 @@ static bool analysis_safe_check(Luau::Frontend& frontend, const char* mainModule
                                 Luau::CheckResult& out, std::string& crashMessage) {
     try {
         out = frontend.check(mainModule);
+        return true;
+    } catch (const std::exception& ex) {
+        crashMessage = ex.what();
+        return false;
+    } catch (...) {
+        crashMessage = "internal Luau checker fault";
+        return false;
+    }
+}
+
+static bool analysis_safe_check(Luau::Frontend& frontend, const char* mainModule,
+                                const Luau::FrontendOptions& optionsOverride, bool accumulateNested,
+                                Luau::CheckResult& out, std::string& crashMessage) {
+    try {
+        Luau::CheckResult checked = frontend.check(mainModule, optionsOverride);
+        if (accumulateNested) {
+            out = std::move(checked);
+            return true;
+        }
+
+        if (std::optional<Luau::CheckResult> ownResult =
+                frontend.getCheckResult(mainModule, false, optionsOverride.forAutocomplete)) {
+            out = std::move(*ownResult);
+        } else {
+            out = std::move(checked);
+        }
         return true;
     } catch (const std::exception& ex) {
         crashMessage = ex.what();
@@ -1058,6 +1253,10 @@ static void analysis_push_type_id(lua_State* L, Luau::TypeId ty, AnalysisTypeSer
         lua_pushnil(L);
         return;
     }
+
+    // TODO: Something more reasonable than 50!
+    if (!lua_checkstack(L, 50))
+        luaL_error(L, "luau.parse: stack overflow while serialising type ID");
 
     Luau::ToStringOptions o = analysis_type_to_string_options();
 
@@ -1273,10 +1472,36 @@ namespace fs = std::filesystem;
 static int load_definition(Luau::Frontend& frontend, std::string_view source,
                            const std::string& packageName) {
     auto r1 = frontend.loadDefinitionFile(frontend.globals, frontend.globals.globalScope, source,
+                                          packageName, true, false);
+    auto r2 = frontend.loadDefinitionFile(frontend.globalsForAutocomplete,
+                                          frontend.globalsForAutocomplete.globalScope, source,
+                                          packageName, true, true);
+    return r1.success && r2.success;
+}
+
+struct AnalysisLoadedDefinition {
+    std::string name;
+    Luau::SourceModule sourceModule;
+    Luau::ModulePtr module;
+    Luau::SourceModule autocompleteSourceModule;
+    Luau::ModulePtr autocompleteModule;
+};
+
+static bool load_workspace_definition(Luau::Frontend& frontend, std::string_view source,
+                                      const std::string& packageName,
+                                      AnalysisLoadedDefinition* state) {
+    auto r1 = frontend.loadDefinitionFile(frontend.globals, frontend.globals.globalScope, source,
                                           packageName, false, false);
     auto r2 = frontend.loadDefinitionFile(frontend.globalsForAutocomplete,
                                           frontend.globalsForAutocomplete.globalScope, source,
                                           packageName, false, true);
+    if (state) {
+        state->name = packageName;
+        state->sourceModule = std::move(r1.sourceModule);
+        state->module = std::move(r1.module);
+        state->autocompleteSourceModule = std::move(r2.sourceModule);
+        state->autocompleteModule = std::move(r2.module);
+    }
     return r1.success && r2.success;
 }
 
@@ -1340,6 +1565,42 @@ static void load_definitions_opt(lua_State* L, int optIdx, Luau::Frontend& front
         lua_pop(L, 1);
     }
     lua_pop(L, 1);  // pop definitions table
+}
+
+static void collect_definitions_opt(lua_State* L, int optIdx,
+                                    std::vector<std::pair<std::string, std::string>>& out) {
+    if (!lua_istable(L, optIdx)) return;
+    lua_getfield(L, optIdx, "definitions");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+
+    int defTable = lua_gettop(L);
+    int n = (int)lua_objlen(L, defTable);
+    for (int i = 1; i <= n; i++) {
+        lua_rawgeti(L, defTable, i);
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, -1, &len);
+            out.emplace_back("@def" + std::to_string(i), std::string(s, len));
+        } else if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "source");
+            size_t len = 0;
+            const char* s = lua_isstring(L, -1) ? lua_tolstring(L, -1, &len) : nullptr;
+            std::string source = s ? std::string(s, len) : std::string();
+            lua_pop(L, 1);
+
+            lua_getfield(L, -1, "name");
+            const char* pkg = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
+            std::string pkgName = pkg ? std::string(pkg) : ("@def" + std::to_string(i));
+            lua_pop(L, 1);
+
+            if (s) out.emplace_back(std::move(pkgName), std::move(source));
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
 }
 
 // -- Read optional filePath from options table -------------------------------
@@ -1423,6 +1684,15 @@ static std::optional<Luau::SolverMode> parse_solver_opt(lua_State* L, int idx) {
     return out;
 }
 
+static bool parse_accumulate_nested_opt(lua_State* L, int idx, bool fallback) {
+    if (!lua_istable(L, idx)) return fallback;
+    lua_getfield(L, idx, "accumulateNested");
+    bool out = fallback;
+    if (lua_isboolean(L, -1)) out = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return out;
+}
+
 static void analysis_push_lint_warning(lua_State* L, const Luau::LintWarning& warning,
                                        const char* severity) {
     lua_createtable(L, 0, 5);
@@ -1441,6 +1711,7 @@ static void analysis_push_lint_warning(lua_State* L, const Luau::LintWarning& wa
 struct EryxFileResolver : Luau::FileResolver {
     std::string mainSource;
     Luau::ModuleName mainModule;  // absolute path or "=main" fallback
+    std::unordered_map<Luau::ModuleName, std::string> managedSources;
     mutable lua_State* helperState = nullptr;
 
     ~EryxFileResolver() {
@@ -1525,6 +1796,11 @@ struct EryxFileResolver : Luau::FileResolver {
     }
 
     std::optional<Luau::SourceCode> readSource(const Luau::ModuleName& name) override {
+        auto managed = managedSources.find(name);
+        if (managed != managedSources.end()) {
+            return Luau::SourceCode{ managed->second, Luau::SourceCode::Module };
+        }
+
         if (name == mainModule) {
             return Luau::SourceCode{ mainSource, Luau::SourceCode::Module };
         }
@@ -1665,11 +1941,11 @@ struct EryxConfigResolver : Luau::ConfigResolver {
 
         lua_State* CL = getHelperState();
 
-        auto info = eryx_locate_config(CL, dir, std::nullopt, vfsDir);
+        std::unique_ptr<LocatedConfig> info(eryx_locate_config(CL, dir, std::nullopt, vfsDir));
 
         if (info->found) {
             Luau::Config cfg;
-            cfg.mode = defaultMode;
+            cfg.mode = info->languageMode;
             cfg.enabledLint.warningMask = info->enabledLints;
             cfg.fatalLint.warningMask = info->fatalLints;
             cfg.lintErrors = info->lintErrors;
@@ -1689,78 +1965,34 @@ struct EryxConfigResolver : Luau::ConfigResolver {
         auto [inserted, ok] = cache.emplace(key, std::move(cfg));
         return inserted->second;
     }
+
+    void clearCache() const { cache.clear(); }
 };
-// static Luau::Frontend typecheck(const char* source, const char* fileName, bool annotate) {
-//     return frontend;
-// }
 
-// ---------------------------------------------------------------------------
-// eryx_luau_check(L)   –   lua_CFunction
-//
-// Args:  (source: string [, options: {mode?, annotate?}])
-// Returns: { errors: {...}, annotated?: string }
-// ---------------------------------------------------------------------------
-ERYX_API int eryx_luau_check(lua_State* L) {
-    size_t srcLen = 0;
-    const char* src = luaL_checklstring(L, 1, &srcLen);
+static std::string analysis_path_to_string(const fs::path& p) {
+    if (p.empty()) return std::string();
+    auto u8 = p.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
-    Luau::Mode mode = Luau::Mode::Nonstrict;
-    bool annotate = false;
-
-    const char* filePath = nullptr;
-    size_t filePathLen = 0;
-    std::optional<Luau::SolverMode> solverMode = std::nullopt;
-
-    if (lua_istable(L, 2)) {
-        mode = parse_mode_opt(L, 2, mode);
-        solverMode = parse_solver_opt(L, 2);
-        lua_getfield(L, 2, "annotate");
-        if (lua_isboolean(L, -1)) annotate = lua_toboolean(L, -1) != 0;
-        lua_pop(L, 1);
-        read_file_path_opt(L, 2, filePath, filePathLen);
+static std::string analysis_canonical_file_path(std::string_view path) {
+    fs::path input{ std::string(path) };
+    std::error_code ec;
+    fs::path resolved = fs::weakly_canonical(input, ec);
+    if (ec) {
+        ec.clear();
+        resolved = fs::absolute(input, ec);
+        if (ec) resolved = input;
     }
+    return analysis_path_to_string(resolved);
+}
 
-    const char* mainModule = filePath ? filePath : "=main";
-
-    eryx_enable_all_luau_flags();
-    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
-    eryx_apply_user_flags_opt(L, 2);
-
-    // Configure type checker
-    Luau::FrontendOptions frontendOptions;
-    frontendOptions.retainFullTypeGraphs = annotate;
-    frontendOptions.runLintChecks = true;
-
-    EryxFileResolver fileResolver;
-    fileResolver.mainSource = src;
-    fileResolver.mainModule = mainModule;
-    EryxConfigResolver configResolver;
-    configResolver.L = L;
-    configResolver.defaultMode = mode;
-
-    // TODO: Why do we need that cast?
-    std::unique_ptr<Luau::Frontend> frontendPtr;
-    if (solverMode)
-        frontendPtr = std::make_unique<Luau::Frontend>(
-            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
-    else
-        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
-                                                       &configResolver, frontendOptions);
-    Luau::Frontend& frontend = *frontendPtr;
-
-    Luau::registerBuiltinGlobals(frontend, frontend.globals);
-    Luau::freeze(frontend.globals.globalTypes);
-
-    // Load optional definition files
-    load_definitions_opt(L, 2, frontend);
-
-    // Run a type check
-    Luau::CheckResult cr;
-    std::string crashMessage;
-    bool checkOk = analysis_safe_check(frontend, mainModule, cr, crashMessage);
+static void analysis_push_check_result(lua_State* L, Luau::Frontend& frontend,
+                                       const char* mainModule, const Luau::CheckResult& cr,
+                                       bool checkOk, const std::string& crashMessage,
+                                       bool annotate) {
     lua_createtable(L, 0, 3);
 
-    // errors
     lua_createtable(L, checkOk ? (int)cr.errors.size() : 1, 0);
     if (!checkOk) {
         std::string msg = "luau.check failed: " + crashMessage;
@@ -1774,7 +2006,6 @@ ERYX_API int eryx_luau_check(lua_State* L) {
     }
     lua_setfield(L, -2, "errors");
 
-    // lints
     lua_createtable(L, 0, 3);
     lua_createtable(L, checkOk ? (int)cr.lintResult.errors.size() : 0, 0);
     if (checkOk) {
@@ -1810,8 +2041,7 @@ ERYX_API int eryx_luau_check(lua_State* L) {
     lua_setfield(L, -2, "all");
     lua_setfield(L, -2, "lints");
 
-    // annotated source
-    if (annotate) {
+    if (annotate && checkOk) {
         Luau::SourceModule* sm = frontend.getSourceModule(mainModule);
         Luau::ModulePtr m = frontend.moduleResolver.getModule(mainModule);
         if (sm && m) {
@@ -1822,230 +2052,14 @@ ERYX_API int eryx_luau_check(lua_State* L) {
             lua_pushnil(L);
         }
         lua_setfield(L, -2, "annotated");
-        return 1;
     }
-
-    return 1;
 }
 
-// ---------------------------------------------------------------------------
-// eryx_luau_typeAt(L)   –   lua_CFunction
-//
-// Args:  (source: string, line: number, column: number [, options: {mode?}])
-// Returns: string?
-// ---------------------------------------------------------------------------
-ERYX_API int eryx_luau_typeAt(lua_State* L) {
-    size_t srcLen = 0;
-    const char* src = luaL_checklstring(L, 1, &srcLen);
-    int line = (int)luaL_checkinteger(L, 2);
-    int col = (int)luaL_checkinteger(L, 3);
-
-    Luau::Mode mode = parse_mode_opt(L, 4, Luau::Mode::Strict);
-    bool detailed = false;
-    std::optional<Luau::SolverMode> solverMode = std::nullopt;
-    if (lua_istable(L, 4)) {
-        solverMode = parse_solver_opt(L, 4);
-        lua_getfield(L, 4, "detailed");
-        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
-        lua_pop(L, 1);
-    }
-    const char* filePath = nullptr;
-    size_t filePathLen = 0;
-    read_file_path_opt(L, 4, filePath, filePathLen);
-
-    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
-
-    const char* mainModule = filePath ? filePath : "=main";
-
-    eryx_enable_all_luau_flags();
-    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
-    eryx_apply_user_flags_opt(L, 4);
-
-    // Configure type checker
-    Luau::FrontendOptions frontendOptions;
-    frontendOptions.retainFullTypeGraphs = true;
-    frontendOptions.runLintChecks = true;
-
-    EryxFileResolver fileResolver;
-    fileResolver.mainSource = src;
-    fileResolver.mainModule = mainModule;
-    EryxConfigResolver configResolver;
-    configResolver.defaultMode = mode;
-
-    // TODO: Why do we need that cast?
-    std::unique_ptr<Luau::Frontend> frontendPtr;
-    if (solverMode)
-        frontendPtr = std::make_unique<Luau::Frontend>(
-            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
-    else
-        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
-                                                       &configResolver, frontendOptions);
-    Luau::Frontend& frontend = *frontendPtr;
-
-    Luau::registerBuiltinGlobals(frontend, frontend.globals);
-    Luau::freeze(frontend.globals.globalTypes);
-
-    load_definitions_opt(L, 4, frontend);
-    std::string typeAtCrash;
-    if (!analysis_safe_check(frontend, mainModule, typeAtCrash)) {
-        lua_pushnil(L);
-        return 1;
-    }
-
-    Luau::SourceModule* sm = frontend.getSourceModule(mainModule);
-    Luau::ModulePtr m = frontend.moduleResolver.getModule(mainModule);
-
-    if (!sm || !m) {
-        lua_pushnil(L);
-        return 1;
-    }
-
-    // Try expression type
-    if (auto ty = Luau::findTypeAtPosition(*m, *sm, pos)) {
-        Luau::ToStringOptions o = analysis_type_to_string_options();
-        std::string s = Luau::toString(*ty, o);
-        if (detailed) {
-            lua_createtable(L, 0, 3);
-            lua_pushlstring(L, s.data(), s.size());
-            lua_setfield(L, -2, "display");
-            lua_pushstring(L, "Expression");
-            lua_setfield(L, -2, "source");
-            AnalysisTypeSerdeCtx ctx;
-            analysis_push_type_id(L, *ty, ctx, 0);
-            lua_setfield(L, -2, "type");
-        } else {
-            lua_pushlstring(L, s.data(), s.size());
-        }
-        return 1;
-    }
-
-    // Try binding type
-    if (auto binding = Luau::findBindingAtPosition(*m, *sm, pos)) {
-        Luau::ToStringOptions o = analysis_type_to_string_options();
-        std::string s = Luau::toString(binding->typeId, o);
-        if (detailed) {
-            lua_createtable(L, 0, 3);
-            lua_pushlstring(L, s.data(), s.size());
-            lua_setfield(L, -2, "display");
-            lua_pushstring(L, "Binding");
-            lua_setfield(L, -2, "source");
-            AnalysisTypeSerdeCtx ctx;
-            analysis_push_type_id(L, binding->typeId, ctx, 0);
-            lua_setfield(L, -2, "type");
-        } else {
-            lua_pushlstring(L, s.data(), s.size());
-        }
-        return 1;
-    }
-
-    // Fallback: scan scope bindings for a definition whose location
-    // contains the queried position (handles `local x = 42` where
-    // the cursor is on the LHS name, which is an AstLocal, not an
-    // AstExpr, so the find* helpers above miss it).
-    for (const auto& [scopeLoc, scope] : m->scopes) {
-        for (auto it = scope->bindings.begin(); it != scope->bindings.end(); ++it) {
-            if (it->second.location.containsClosed(pos)) {
-                Luau::ToStringOptions o;
-                o = analysis_type_to_string_options();
-                std::string s = Luau::toString(it->second.typeId, o);
-                if (detailed) {
-                    lua_createtable(L, 0, 3);
-                    lua_pushlstring(L, s.data(), s.size());
-                    lua_setfield(L, -2, "display");
-                    lua_pushstring(L, "ScopeBinding");
-                    lua_setfield(L, -2, "source");
-                    AnalysisTypeSerdeCtx ctx;
-                    analysis_push_type_id(L, it->second.typeId, ctx, 0);
-                    lua_setfield(L, -2, "type");
-                } else {
-                    lua_pushlstring(L, s.data(), s.size());
-                }
-                return 1;
-            }
-        }
-    }
-
-    lua_pushnil(L);
-    return 1;
-}
-
-// ---------------------------------------------------------------------------
-// eryx_luau_autocomplete(L)   –   lua_CFunction
-//
-// Args:  (source: string, line: number, column: number [, options: {mode?}])
-// Returns: { context: string, entries: { [name]: {...} } }
-// ---------------------------------------------------------------------------
-ERYX_API int eryx_luau_autocomplete(lua_State* L) {
-    size_t srcLen = 0;
-    const char* src = luaL_checklstring(L, 1, &srcLen);
-    int line = (int)luaL_checkinteger(L, 2);
-    int col = (int)luaL_checkinteger(L, 3);
-
-    Luau::Mode mode = parse_mode_opt(L, 4, Luau::Mode::Strict);
-    bool detailed = false;
-    std::optional<Luau::SolverMode> solverMode = std::nullopt;
-    if (lua_istable(L, 4)) {
-        solverMode = parse_solver_opt(L, 4);
-        lua_getfield(L, 4, "detailed");
-        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
-        lua_pop(L, 1);
-    }
-    const char* filePath = nullptr;
-    size_t filePathLen = 0;
-    read_file_path_opt(L, 4, filePath, filePathLen);
-
-    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
-
-    const char* mainModule = filePath ? filePath : "=main";
-
-    eryx_enable_all_luau_flags();
-    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
-    eryx_apply_user_flags_opt(L, 4);
-
-    // Configure type checker
-    Luau::FrontendOptions frontendOptions;
-    frontendOptions.retainFullTypeGraphs = true;
-    frontendOptions.runLintChecks = true;
-
-    EryxFileResolver fileResolver;
-    fileResolver.mainSource = src;
-    fileResolver.mainModule = mainModule;
-    EryxConfigResolver configResolver;
-    configResolver.L = L;
-    configResolver.defaultMode = mode;
-
-    // TODO: Why do we need that cast?
-    std::unique_ptr<Luau::Frontend> frontendPtr;
-    if (solverMode)
-        frontendPtr = std::make_unique<Luau::Frontend>(
-            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
-    else
-        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
-                                                       &configResolver, frontendOptions);
-    Luau::Frontend& frontend = *frontendPtr;
-
-    Luau::registerBuiltinGlobals(frontend, frontend.globals);
-    Luau::freeze(frontend.globals.globalTypes);
-    Luau::freeze(frontend.globalsForAutocomplete.globalTypes);
-
-    // Run autocomplete type check
-    load_definitions_opt(L, 4, frontend);
-    Luau::FrontendOptions acOpts = frontendOptions;
-    acOpts.forAutocomplete = true;
-    std::string acCrash;
-    if (!analysis_safe_check(frontend, mainModule, acOpts, acCrash)) {
-        lua_createtable(L, 0, 2);
-        lua_pushstring(L, "Unknown");
-        lua_setfield(L, -2, "context");
-        lua_createtable(L, 0, 0);
-        lua_setfield(L, -2, "entries");
-        return 1;
-    }
-
-    Luau::AutocompleteResult acResult = Luau::autocomplete(frontend, mainModule, pos, nullptr);
+static void analysis_push_autocomplete_result(lua_State* L,
+                                              const Luau::AutocompleteResult& acResult,
+                                              bool detailed) {
     lua_createtable(L, 0, 2);
 
-    // context
     const char* ctxStr = "Unknown";
     switch (acResult.context) {
         case Luau::AutocompleteContext::Expression:
@@ -2072,7 +2086,6 @@ ERYX_API int eryx_luau_autocomplete(lua_State* L) {
     lua_pushstring(L, ctxStr);
     lua_setfield(L, -2, "context");
 
-    // entries
     lua_createtable(L, 0, (int)acResult.entryMap.size());
     for (const auto& [name, entry] : acResult.entryMap) {
         lua_createtable(L, 0, 4);
@@ -2126,6 +2139,12 @@ ERYX_API int eryx_luau_autocomplete(lua_State* L) {
             lua_setfield(L, -2, "deprecated");
         }
 
+        if (entry.documentationSymbol) {
+            lua_pushlstring(L, entry.documentationSymbol->data(),
+                            entry.documentationSymbol->size());
+            lua_setfield(L, -2, "documentationSymbol");
+        }
+
         if (entry.typeCorrect != Luau::TypeCorrectKind::None) {
             const char* tc = entry.typeCorrect == Luau::TypeCorrectKind::Correct
                                  ? "Correct"
@@ -2150,7 +2169,2483 @@ ERYX_API int eryx_luau_autocomplete(lua_State* L) {
         lua_setfield(L, -2, name.c_str());
     }
     lua_setfield(L, -2, "entries");
+}
 
+static bool analysis_push_type_at_from_checked_module(lua_State* L, Luau::Module& m,
+                                                      Luau::SourceModule& sm, Luau::Position pos,
+                                                      bool detailed) {
+    if (auto ty = Luau::findTypeAtPosition(m, sm, pos)) {
+        Luau::ToStringOptions o = analysis_type_to_string_options();
+        std::string s = Luau::toString(*ty, o);
+        if (detailed) {
+            lua_createtable(L, 0, 3);
+            lua_pushlstring(L, s.data(), s.size());
+            lua_setfield(L, -2, "display");
+            lua_pushstring(L, "Expression");
+            lua_setfield(L, -2, "source");
+            AnalysisTypeSerdeCtx ctx;
+            analysis_push_type_id(L, *ty, ctx, 0);
+            lua_setfield(L, -2, "type");
+        } else {
+            lua_pushlstring(L, s.data(), s.size());
+        }
+        return true;
+    }
+
+    if (auto binding = Luau::findBindingAtPosition(m, sm, pos)) {
+        Luau::ToStringOptions o = analysis_type_to_string_options();
+        std::string s = Luau::toString(binding->typeId, o);
+        if (detailed) {
+            lua_createtable(L, 0, 3);
+            lua_pushlstring(L, s.data(), s.size());
+            lua_setfield(L, -2, "display");
+            lua_pushstring(L, "Binding");
+            lua_setfield(L, -2, "source");
+            AnalysisTypeSerdeCtx ctx;
+            analysis_push_type_id(L, binding->typeId, ctx, 0);
+            lua_setfield(L, -2, "type");
+        } else {
+            lua_pushlstring(L, s.data(), s.size());
+        }
+        return true;
+    }
+
+    for (const auto& [scopeLoc, scope] : m.scopes) {
+        for (auto it = scope->bindings.begin(); it != scope->bindings.end(); ++it) {
+            if (it->second.location.containsClosed(pos)) {
+                Luau::ToStringOptions o = analysis_type_to_string_options();
+                std::string s = Luau::toString(it->second.typeId, o);
+                if (detailed) {
+                    lua_createtable(L, 0, 3);
+                    lua_pushlstring(L, s.data(), s.size());
+                    lua_setfield(L, -2, "display");
+                    lua_pushstring(L, "ScopeBinding");
+                    lua_setfield(L, -2, "source");
+                    AnalysisTypeSerdeCtx ctx;
+                    analysis_push_type_id(L, it->second.typeId, ctx, 0);
+                    lua_setfield(L, -2, "type");
+                } else {
+                    lua_pushlstring(L, s.data(), s.size());
+                }
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static bool analysis_push_typeof_module_result(lua_State* L, Luau::Frontend& frontend,
+                                               const Luau::ModulePtr& m, bool detailed) {
+    if (!m || !m->returnType) {
+        return false;
+    }
+
+    Luau::ToStringOptions o = analysis_type_to_string_options();
+    std::string s = Luau::toString(m->returnType, o);
+    if (detailed) {
+        lua_createtable(L, 0, 4);
+        lua_pushlstring(L, s.data(), s.size());
+        lua_setfield(L, -2, "display");
+        lua_pushstring(L, "Module");
+        lua_setfield(L, -2, "source");
+        AnalysisTypeSerdeCtx ctx;
+        analysis_push_typepack_id(L, m->returnType, ctx, 0);
+        lua_setfield(L, -2, "typePack");
+        std::string readable = frontend.fileResolver->getHumanReadableModuleName(m->name);
+        if (!readable.empty()) {
+            lua_pushlstring(L, readable.data(), readable.size());
+            lua_setfield(L, -2, "moduleName");
+        }
+    } else {
+        lua_pushlstring(L, s.data(), s.size());
+    }
+    return true;
+}
+
+struct AnalysisWorkspace {
+    EryxFileResolver fileResolver;
+    EryxConfigResolver configResolver;
+    std::unique_ptr<Luau::Frontend> frontend;
+    Luau::FrontendOptions checkOptions;
+    Luau::Mode mode = Luau::Mode::Strict;
+    std::optional<Luau::SolverMode> solverMode = Luau::SolverMode::New;
+    std::unordered_set<std::string> seenModules;
+    std::vector<std::pair<std::string, std::string>> definitions;
+    std::vector<AnalysisLoadedDefinition> loadedDefinitions;
+};
+
+static udataRef* analysis_workspace_ref(lua_State* L);
+
+static AnalysisWorkspace* analysis_check_workspace(lua_State* L, int idx) {
+    return static_cast<AnalysisWorkspace*>(eryxUdata_checkudata(L, analysis_workspace_ref(L), idx));
+}
+
+static void analysis_workspace_mark_dirty_if_graph_missing(AnalysisWorkspace* ws,
+                                                           const std::string& moduleName) {
+    Luau::ModulePtr module = ws->frontend->moduleResolver.getModule(moduleName);
+    if (module && module->internalTypes.types.empty()) {
+        ws->frontend->markDirty(moduleName);
+    }
+}
+
+static std::string analysis_workspace_module_name_arg(lua_State* L, int idx) {
+    return analysis_canonical_file_path(luaL_checkstring(L, idx));
+}
+
+static Luau::Position analysis_position_arg(lua_State* L, int lineIdx, int colIdx) {
+    int line = (int)luaL_checkinteger(L, lineIdx);
+    int col = (int)luaL_checkinteger(L, colIdx);
+    return Luau::Position{ (unsigned)std::max(line - 1, 0), (unsigned)std::max(col - 1, 0) };
+}
+
+static bool analysis_bool_field(lua_State* L, int idx, const char* name, bool fallback) {
+    if (!lua_istable(L, idx)) return fallback;
+    lua_getfield(L, idx, name);
+    bool out = fallback;
+    if (lua_isboolean(L, -1)) out = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return out;
+}
+
+static bool analysis_workspace_check_for_query(lua_State* L, AnalysisWorkspace* ws,
+                                               const Luau::ModuleName& moduleName,
+                                               bool forAutocomplete, bool retainFullTypeGraphs,
+                                               Luau::SourceModule*& sourceModule,
+                                               Luau::ModulePtr& module) {
+    AnalysisCancellationScope cancellation;
+    Luau::FrontendOptions opts = ws->checkOptions;
+    opts.forAutocomplete = forAutocomplete;
+    opts.retainFullTypeGraphs = retainFullTypeGraphs;
+    cancellation.apply(opts);
+    if (retainFullTypeGraphs) analysis_workspace_mark_dirty_if_graph_missing(ws, moduleName);
+
+    std::string crashMessage;
+    if (!analysis_safe_check(*ws->frontend, moduleName.c_str(), opts, crashMessage)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        return false;
+    }
+
+    analysis_throw_if_cancelled(L, cancellation);
+    ws->seenModules.insert(moduleName);
+    sourceModule = ws->frontend->getSourceModule(moduleName);
+    module = forAutocomplete ? ws->frontend->moduleResolverForAutocomplete.getModule(moduleName)
+                             : ws->frontend->moduleResolver.getModule(moduleName);
+    if (!module) module = ws->frontend->moduleResolver.getModule(moduleName);
+    return sourceModule && module;
+}
+
+static void analysis_push_optional_location(lua_State* L,
+                                            const std::optional<Luau::Location>& loc) {
+    if (loc)
+        analysis_push_location(L, *loc);
+    else
+        lua_pushnil(L);
+}
+
+static void analysis_push_module_location(lua_State* L, Luau::Frontend& frontend,
+                                          const Luau::ModuleName& moduleName,
+                                          const Luau::Location& loc) {
+    lua_createtable(L, 0, 4);
+    lua_pushlstring(L, moduleName.data(), moduleName.size());
+    lua_setfield(L, -2, "moduleName");
+    std::string readable = frontend.fileResolver->getHumanReadableModuleName(moduleName);
+    if (!readable.empty()) {
+        lua_pushlstring(L, readable.data(), readable.size());
+        lua_setfield(L, -2, "humanReadableName");
+    }
+    analysis_push_location(L, loc);
+    lua_setfield(L, -2, "location");
+}
+
+static std::optional<Luau::Location> analysis_type_definition_location(Luau::TypeId ty) {
+    ty = Luau::follow(ty);
+    if (auto ftv = Luau::get<Luau::FunctionType>(ty)) {
+        if (ftv->definition) return ftv->definition->originalNameLocation;
+    } else if (auto ttv = Luau::get<Luau::TableType>(ty)) {
+        return ttv->definitionLocation;
+    } else if (auto mtv = Luau::get<Luau::MetatableType>(ty)) {
+        return analysis_type_definition_location(mtv->table);
+    } else if (auto etv = Luau::get<Luau::ExternType>(ty)) {
+        return etv->definitionLocation;
+    }
+    return std::nullopt;
+}
+
+static std::optional<Luau::ModuleName> analysis_type_definition_module(Luau::TypeId ty) {
+    ty = Luau::follow(ty);
+    return Luau::getDefinitionModuleName(ty);
+}
+
+struct AnalysisFindNodeType : public Luau::AstVisitor {
+    Luau::Position pos;
+    Luau::Position documentEnd;
+    Luau::AstNode* best = nullptr;
+    bool closed = false;
+
+    AnalysisFindNodeType(Luau::Position pos, Luau::Position documentEnd, bool closed)
+        : pos(pos), documentEnd(documentEnd), closed(closed) {}
+
+    bool isCloserMatch(Luau::Location& loc) const {
+        return (closed ? loc.containsClosed(pos) : loc.contains(pos)) &&
+               (!best || best->location.encloses(loc));
+    }
+
+    bool visit(Luau::AstNode* node) override {
+        if (isCloserMatch(node->location)) {
+            best = node;
+            return true;
+        }
+        if (node->location.end == documentEnd && pos >= documentEnd) {
+            best = node;
+            return true;
+        }
+        return false;
+    }
+
+    bool visit(Luau::AstType* node) override { return visit(static_cast<Luau::AstNode*>(node)); }
+    bool visit(Luau::AstTypePack* node) override {
+        return visit(static_cast<Luau::AstNode*>(node));
+    }
+    bool visit(Luau::AstGenericType*) override { return false; }
+    bool visit(Luau::AstGenericTypePack*) override { return false; }
+
+    bool visit(Luau::AstStatBlock* block) override {
+        visit(static_cast<Luau::AstNode*>(block));
+        for (Luau::AstStat* stat : block->body) {
+            if (stat->location.end < pos) continue;
+            if (stat->location.begin > pos) break;
+            stat->visit(this);
+        }
+        return false;
+    }
+};
+
+static Luau::AstNode* analysis_find_node_or_type_at_position(const Luau::SourceModule& source,
+                                                             Luau::Position pos,
+                                                             bool closed = false) {
+    const Luau::Position end = source.root->location.end;
+    if (pos < source.root->location.begin) return source.root;
+    if (pos > end) pos = end;
+    AnalysisFindNodeType finder{ pos, end, closed };
+    finder.visit(source.root);
+    return finder.best;
+}
+
+struct AnalysisFindSymbolReferences : public Luau::AstVisitor {
+    Luau::Symbol symbol;
+    std::vector<Luau::Location> result;
+
+    explicit AnalysisFindSymbolReferences(Luau::Symbol symbol) : symbol(symbol) {}
+
+    bool visitLocal(Luau::AstLocal* local) const { return Luau::Symbol(local) == symbol; }
+    bool visitGlobal(const Luau::AstName& name) const { return Luau::Symbol(name) == symbol; }
+
+    bool visit(Luau::AstStatLocalFunction* fn) override {
+        if (visitLocal(fn->name)) result.push_back(fn->name->location);
+        return true;
+    }
+    bool visit(Luau::AstStatLocal* stat) override {
+        for (Luau::AstLocal* local : stat->vars) {
+            if (visitLocal(local)) result.push_back(local->location);
+        }
+        return true;
+    }
+    bool visit(Luau::AstExprLocal* local) override {
+        if (visitLocal(local->local)) result.push_back(local->location);
+        return true;
+    }
+    bool visit(Luau::AstExprGlobal* global) override {
+        if (visitGlobal(global->name)) result.push_back(global->location);
+        return true;
+    }
+    bool visit(Luau::AstExprFunction* fn) override {
+        for (Luau::AstLocal* local : fn->args) {
+            if (visitLocal(local)) result.push_back(local->location);
+        }
+        return true;
+    }
+    bool visit(Luau::AstStatFor* stat) override {
+        if (visitLocal(stat->var)) result.push_back(stat->var->location);
+        return true;
+    }
+    bool visit(Luau::AstStatForIn* stat) override {
+        for (Luau::AstLocal* local : stat->vars) {
+            if (visitLocal(local)) result.push_back(local->location);
+        }
+        return true;
+    }
+    bool visit(Luau::AstType*) override { return true; }
+    bool visit(Luau::AstTypePack*) override { return true; }
+    bool visit(Luau::AstTypeReference* ref) override {
+        if (ref->prefix && symbol.local && ref->prefix.value() == symbol.astName())
+            result.push_back(ref->prefixLocation.value());
+        return true;
+    }
+};
+
+struct AnalysisFindTypeReferences : public Luau::AstVisitor {
+    Luau::Name typeName;
+    std::optional<Luau::Name> prefix;
+    std::vector<Luau::Location> result;
+
+    AnalysisFindTypeReferences(Luau::Name typeName, std::optional<Luau::Name> prefix)
+        : typeName(std::move(typeName)), prefix(std::move(prefix)) {}
+
+    bool visit(Luau::AstType*) override { return true; }
+    bool visit(Luau::AstTypePack*) override { return true; }
+    bool visit(Luau::AstTypeReference* ref) override {
+        bool prefixMatches =
+            (!prefix && !ref->prefix) || (prefix && ref->prefix && ref->prefix->value == *prefix);
+        if (ref->name.value == typeName && prefixMatches) result.push_back(ref->nameLocation);
+        return true;
+    }
+};
+
+static void analysis_push_location_array(lua_State* L, Luau::Frontend& frontend,
+                                         const Luau::ModuleName& moduleName,
+                                         const std::vector<Luau::Location>& locations) {
+    lua_createtable(L, (int)locations.size(), 0);
+    for (size_t i = 0; i < locations.size(); ++i) {
+        analysis_push_module_location(L, frontend, moduleName, locations[i]);
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+}
+
+static void analysis_workspace_rebuild_frontend(AnalysisWorkspace* ws) {
+    if (ws->solverMode) {
+        ws->frontend = std::make_unique<Luau::Frontend>(*ws->solverMode,
+                                                        (Luau::FileResolver*)&ws->fileResolver,
+                                                        &ws->configResolver, ws->checkOptions);
+    } else {
+        ws->frontend = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&ws->fileResolver,
+                                                        &ws->configResolver, ws->checkOptions);
+    }
+
+    Luau::registerBuiltinGlobals(*ws->frontend, ws->frontend->globals);
+    Luau::freeze(ws->frontend->globals.globalTypes);
+    ws->loadedDefinitions.clear();
+    for (const auto& [name, source] : ws->definitions) {
+        AnalysisLoadedDefinition state;
+        load_workspace_definition(*ws->frontend, source, name, &state);
+        ws->loadedDefinitions.push_back(std::move(state));
+    }
+    ws->seenModules.clear();
+}
+
+static void analysis_workspace_push_dirty_modules(
+    lua_State* L, const std::vector<Luau::ModuleName>& dirtyModules) {
+    lua_createtable(L, (int)dirtyModules.size(), 0);
+    for (size_t i = 0; i < dirtyModules.size(); i++) {
+        lua_pushlstring(L, dirtyModules[i].data(), dirtyModules[i].size());
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+}
+
+template <typename Container>
+static void analysis_workspace_push_module_name_list(lua_State* L, const Container& modules) {
+    lua_createtable(L, (int)modules.size(), 0);
+    int i = 1;
+    for (const Luau::ModuleName& moduleName : modules) {
+        lua_pushlstring(L, moduleName.data(), moduleName.size());
+        lua_rawseti(L, -2, i++);
+    }
+}
+
+static void analysis_workspace_push_stats(lua_State* L, const Luau::Frontend::Stats& stats) {
+    lua_createtable(L, 0, 12);
+    lua_pushinteger(L, (lua_Integer)stats.files);
+    lua_setfield(L, -2, "files");
+    lua_pushinteger(L, (lua_Integer)stats.lines);
+    lua_setfield(L, -2, "lines");
+    lua_pushinteger(L, (lua_Integer)stats.filesStrict);
+    lua_setfield(L, -2, "filesStrict");
+    lua_pushinteger(L, (lua_Integer)stats.filesNonstrict);
+    lua_setfield(L, -2, "filesNonstrict");
+    lua_pushinteger(L, (lua_Integer)stats.typesAllocated);
+    lua_setfield(L, -2, "typesAllocated");
+    lua_pushinteger(L, (lua_Integer)stats.typePacksAllocated);
+    lua_setfield(L, -2, "typePacksAllocated");
+    lua_pushinteger(L, (lua_Integer)stats.boolSingletonsMinted);
+    lua_setfield(L, -2, "boolSingletonsMinted");
+    lua_pushinteger(L, (lua_Integer)stats.strSingletonsMinted);
+    lua_setfield(L, -2, "strSingletonsMinted");
+    lua_pushinteger(L, (lua_Integer)stats.uniqueStrSingletonsMinted);
+    lua_setfield(L, -2, "uniqueStrSingletonsMinted");
+    lua_pushnumber(L, stats.timeRead);
+    lua_setfield(L, -2, "timeRead");
+    lua_pushnumber(L, stats.timeParse);
+    lua_setfield(L, -2, "timeParse");
+    lua_pushnumber(L, stats.timeCheck);
+    lua_setfield(L, -2, "timeCheck");
+    lua_pushnumber(L, stats.timeLint);
+    lua_setfield(L, -2, "timeLint");
+    lua_pushinteger(L, (lua_Integer)stats.dynamicConstraintsCreated);
+    lua_setfield(L, -2, "dynamicConstraintsCreated");
+}
+
+static void analysis_workspace_push_module_info(lua_State* L, AnalysisWorkspace* ws,
+                                                const Luau::ModuleName& moduleName) {
+    lua_createtable(L, 0, 11);
+
+    lua_pushlstring(L, moduleName.data(), moduleName.size());
+    lua_setfield(L, -2, "moduleName");
+
+    std::string readable = ws->frontend->fileResolver->getHumanReadableModuleName(moduleName);
+    if (!readable.empty()) {
+        lua_pushlstring(L, readable.data(), readable.size());
+        lua_setfield(L, -2, "humanReadableName");
+    }
+
+    lua_pushboolean(L, ws->fileResolver.managedSources.count(moduleName) != 0);
+    lua_setfield(L, -2, "managed");
+
+    bool hasSourceModule = ws->frontend->getSourceModule(moduleName) != nullptr;
+    lua_pushboolean(L, hasSourceModule);
+    lua_setfield(L, -2, "parsed");
+
+    lua_pushboolean(L, ws->frontend->isDirty(moduleName, false));
+    lua_setfield(L, -2, "dirty");
+    lua_pushboolean(L, ws->frontend->isDirty(moduleName, true));
+    lua_setfield(L, -2, "autocompleteDirty");
+    lua_pushboolean(L, ws->frontend->allModuleDependenciesValid(moduleName, false));
+    lua_setfield(L, -2, "dependenciesValid");
+    lua_pushboolean(L, ws->frontend->allModuleDependenciesValid(moduleName, true));
+    lua_setfield(L, -2, "autocompleteDependenciesValid");
+
+    auto it = ws->frontend->sourceNodes.find(moduleName);
+    if (it != ws->frontend->sourceNodes.end() && it->second) {
+        analysis_workspace_push_module_name_list(L, it->second->requireSet);
+        lua_setfield(L, -2, "dependencies");
+        analysis_workspace_push_module_name_list(L, it->second->dependents);
+        lua_setfield(L, -2, "dependents");
+    } else {
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "dependencies");
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "dependents");
+    }
+}
+
+static void analysis_workspace_push_parse_result(lua_State* L, AnalysisWorkspace* ws,
+                                                 const Luau::ModuleName& moduleName) {
+    lua_createtable(L, 0, 4);
+    lua_pushboolean(L, true);
+    lua_setfield(L, -2, "ok");
+    analysis_workspace_push_module_info(L, ws, moduleName);
+    lua_setfield(L, -2, "module");
+    analysis_workspace_push_stats(L, ws->frontend->stats);
+    lua_setfield(L, -2, "stats");
+}
+
+static std::vector<Luau::ModuleName> analysis_workspace_mark_dirty(
+    AnalysisWorkspace* ws, const Luau::ModuleName& moduleName) {
+    std::vector<Luau::ModuleName> dirtyModules;
+    ws->frontend->markDirty(moduleName, &dirtyModules);
+    if (dirtyModules.empty()) {
+        dirtyModules.push_back(moduleName);
+    }
+    ws->seenModules.insert(moduleName);
+    return dirtyModules;
+}
+
+static void analysis_workspace_dtor(lua_State*, void* ud) {
+    auto* ws = static_cast<AnalysisWorkspace*>(ud);
+    ws->~AnalysisWorkspace();
+}
+
+static int analysis_workspace_checkFile(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    bool annotate = false;
+    bool accumulateNested = true;
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "annotate");
+        if (lua_isboolean(L, -1)) annotate = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        accumulateNested = parse_accumulate_nested_opt(L, 3, accumulateNested);
+    }
+
+    AnalysisCancellationScope cancellation;
+    Luau::FrontendOptions opts = ws->checkOptions;
+    opts.retainFullTypeGraphs = opts.retainFullTypeGraphs || annotate;
+    cancellation.apply(opts);
+
+    Luau::CheckResult cr;
+    std::string crashMessage;
+    bool checkOk = true;
+    try {
+        checkOk = analysis_safe_check(*ws->frontend, moduleName.c_str(), opts, accumulateNested, cr,
+                                      crashMessage);
+        ws->seenModules.insert(moduleName);
+    } catch (const std::exception& ex) {
+        checkOk = false;
+        crashMessage = ex.what();
+    } catch (...) {
+        checkOk = false;
+        crashMessage = "internal Luau checker fault";
+    }
+
+    analysis_throw_if_cancelled(L, cancellation);
+    analysis_push_check_result(L, *ws->frontend, moduleName.c_str(), cr, checkOk, crashMessage,
+                               annotate);
+    return 1;
+}
+
+static int analysis_workspace_typeAt(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    int line = (int)luaL_checkinteger(L, 3);
+    int col = (int)luaL_checkinteger(L, 4);
+    bool detailed = false;
+    if (lua_istable(L, 5)) {
+        lua_getfield(L, 5, "detailed");
+        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+
+    AnalysisCancellationScope cancellation;
+    Luau::FrontendOptions opts = ws->checkOptions;
+    opts.retainFullTypeGraphs = true;
+    cancellation.apply(opts);
+    analysis_workspace_mark_dirty_if_graph_missing(ws, moduleName);
+    std::string crashMessage;
+    if (!analysis_safe_check(*ws->frontend, moduleName.c_str(), opts, crashMessage)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        lua_pushnil(L);
+        return 1;
+    }
+    analysis_throw_if_cancelled(L, cancellation);
+    ws->seenModules.insert(moduleName);
+
+    Luau::SourceModule* sm = ws->frontend->getSourceModule(moduleName);
+    Luau::ModulePtr m = ws->frontend->moduleResolver.getModule(moduleName);
+    if (!sm || !m) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
+    if (analysis_push_type_at_from_checked_module(L, *m, *sm, pos, detailed)) return 1;
+
+    lua_pushnil(L);
+    return 1;
+}
+
+static int analysis_workspace_typeofModule(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    bool detailed = false;
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "detailed");
+        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+
+    AnalysisCancellationScope cancellation;
+    Luau::FrontendOptions opts = ws->checkOptions;
+    opts.retainFullTypeGraphs = detailed;
+    cancellation.apply(opts);
+    if (opts.retainFullTypeGraphs) analysis_workspace_mark_dirty_if_graph_missing(ws, moduleName);
+    std::string crashMessage;
+    if (!analysis_safe_check(*ws->frontend, moduleName.c_str(), opts, crashMessage)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        lua_pushnil(L);
+        return 1;
+    }
+    analysis_throw_if_cancelled(L, cancellation);
+    ws->seenModules.insert(moduleName);
+
+    Luau::ModulePtr m = ws->frontend->moduleResolver.getModule(moduleName);
+    if (!analysis_push_typeof_module_result(L, *ws->frontend, m, detailed)) {
+        lua_pushnil(L);
+    }
+    return 1;
+}
+
+static int analysis_workspace_autocomplete(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    int line = (int)luaL_checkinteger(L, 3);
+    int col = (int)luaL_checkinteger(L, 4);
+    bool detailed = false;
+    if (lua_istable(L, 5)) {
+        lua_getfield(L, 5, "detailed");
+        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+
+    AnalysisCancellationScope cancellation;
+    Luau::FrontendOptions opts = ws->checkOptions;
+    opts.retainFullTypeGraphs = true;
+    opts.forAutocomplete = true;
+    cancellation.apply(opts);
+    analysis_workspace_mark_dirty_if_graph_missing(ws, moduleName);
+    std::string crashMessage;
+    if (!analysis_safe_check(*ws->frontend, moduleName.c_str(), opts, crashMessage)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        lua_createtable(L, 0, 2);
+        lua_pushstring(L, "Unknown");
+        lua_setfield(L, -2, "context");
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "entries");
+        return 1;
+    }
+    analysis_throw_if_cancelled(L, cancellation);
+    ws->seenModules.insert(moduleName);
+
+    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
+    Luau::AutocompleteResult acResult = Luau::autocomplete(*ws->frontend, moduleName, pos, nullptr);
+    analysis_push_autocomplete_result(L, acResult, detailed);
+    return 1;
+}
+
+static int analysis_workspace_moduleName(lua_State* L) {
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    lua_pushlstring(L, moduleName.data(), moduleName.size());
+    return 1;
+}
+
+static int analysis_workspace_setSource(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    size_t sourceLen = 0;
+    const char* source = luaL_checklstring(L, 3, &sourceLen);
+
+    ws->fileResolver.managedSources[moduleName] = std::string(source, sourceLen);
+    std::vector<Luau::ModuleName> dirtyModules = analysis_workspace_mark_dirty(ws, moduleName);
+    analysis_workspace_push_dirty_modules(L, dirtyModules);
+    return 1;
+}
+
+static int analysis_workspace_clearSource(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    ws->fileResolver.managedSources.erase(moduleName);
+    std::vector<Luau::ModuleName> dirtyModules = analysis_workspace_mark_dirty(ws, moduleName);
+    analysis_workspace_push_dirty_modules(L, dirtyModules);
+    return 1;
+}
+
+static int analysis_workspace_parseFile(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    try {
+        ws->frontend->parse(moduleName);
+        ws->seenModules.insert(moduleName);
+        analysis_workspace_push_parse_result(L, ws, moduleName);
+        return 1;
+    } catch (const std::exception& ex) {
+        lua_createtable(L, 0, 3);
+        lua_pushboolean(L, false);
+        lua_setfield(L, -2, "ok");
+        lua_pushstring(L, ex.what());
+        lua_setfield(L, -2, "error");
+        lua_pushlstring(L, moduleName.data(), moduleName.size());
+        lua_setfield(L, -2, "moduleName");
+        return 1;
+    } catch (...) {
+        lua_createtable(L, 0, 3);
+        lua_pushboolean(L, false);
+        lua_setfield(L, -2, "ok");
+        lua_pushstring(L, "internal Luau parser fault");
+        lua_setfield(L, -2, "error");
+        lua_pushlstring(L, moduleName.data(), moduleName.size());
+        lua_setfield(L, -2, "moduleName");
+        return 1;
+    }
+}
+
+static int analysis_workspace_parseFiles(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+
+    std::vector<Luau::ModuleName> moduleNames;
+    int n = (int)lua_objlen(L, 2);
+    moduleNames.reserve(n);
+    for (int i = 1; i <= n; i++) {
+        lua_rawgeti(L, 2, i);
+        std::string moduleName = analysis_canonical_file_path(luaL_checkstring(L, -1));
+        lua_pop(L, 1);
+        moduleNames.push_back(moduleName);
+    }
+
+    try {
+        ws->frontend->parseModules(moduleNames);
+        for (const Luau::ModuleName& moduleName : moduleNames) {
+            ws->seenModules.insert(moduleName);
+        }
+
+        lua_createtable(L, 0, 3);
+        lua_pushboolean(L, true);
+        lua_setfield(L, -2, "ok");
+        analysis_workspace_push_module_name_list(L, moduleNames);
+        lua_setfield(L, -2, "modules");
+        analysis_workspace_push_stats(L, ws->frontend->stats);
+        lua_setfield(L, -2, "stats");
+        return 1;
+    } catch (const std::exception& ex) {
+        lua_createtable(L, 0, 2);
+        lua_pushboolean(L, false);
+        lua_setfield(L, -2, "ok");
+        lua_pushstring(L, ex.what());
+        lua_setfield(L, -2, "error");
+        return 1;
+    } catch (...) {
+        lua_createtable(L, 0, 2);
+        lua_pushboolean(L, false);
+        lua_setfield(L, -2, "ok");
+        lua_pushstring(L, "internal Luau parser fault");
+        lua_setfield(L, -2, "error");
+        return 1;
+    }
+}
+
+static int analysis_workspace_moduleInfo(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    analysis_workspace_push_module_info(L, ws, moduleName);
+    return 1;
+}
+
+static int analysis_workspace_knownModules(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::unordered_set<Luau::ModuleName> seen;
+    std::vector<Luau::ModuleName> modules;
+
+    auto add = [&](const Luau::ModuleName& moduleName) {
+        if (seen.insert(moduleName).second) {
+            modules.push_back(moduleName);
+        }
+    };
+
+    for (const auto& [moduleName, _] : ws->frontend->sourceNodes) add(moduleName);
+    for (const auto& [moduleName, _] : ws->fileResolver.managedSources) add(moduleName);
+    for (const std::string& moduleName : ws->seenModules) add(moduleName);
+
+    std::sort(modules.begin(), modules.end());
+    analysis_workspace_push_module_name_list(L, modules);
+    return 1;
+}
+
+static int analysis_workspace_dependencies(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    auto it = ws->frontend->sourceNodes.find(moduleName);
+    if (it == ws->frontend->sourceNodes.end() || !it->second) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    analysis_workspace_push_module_name_list(L, it->second->requireSet);
+    return 1;
+}
+
+static int analysis_workspace_dependents(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    auto it = ws->frontend->sourceNodes.find(moduleName);
+    if (it == ws->frontend->sourceNodes.end() || !it->second) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    analysis_workspace_push_module_name_list(L, it->second->dependents);
+    return 1;
+}
+
+static int analysis_workspace_stats(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    analysis_workspace_push_stats(L, ws->frontend->stats);
+    return 1;
+}
+
+static int analysis_workspace_clearStats(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    ws->frontend->clearStats();
+    return 0;
+}
+
+static int analysis_workspace_markDirty(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    std::vector<Luau::ModuleName> dirtyModules = analysis_workspace_mark_dirty(ws, moduleName);
+    analysis_workspace_push_dirty_modules(L, dirtyModules);
+    return 1;
+}
+
+static int analysis_workspace_markAllDirty(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::vector<Luau::ModuleName> allDirtyModules;
+    for (const std::string& moduleName : ws->seenModules) {
+        std::vector<Luau::ModuleName> dirtyModules;
+        ws->frontend->markDirty(moduleName, &dirtyModules);
+        allDirtyModules.insert(allDirtyModules.end(), dirtyModules.begin(), dirtyModules.end());
+    }
+    analysis_workspace_push_dirty_modules(L, allDirtyModules);
+    return 1;
+}
+
+static int analysis_workspace_clearConfigCache(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    ws->configResolver.clearCache();
+    if (lua_toboolean(L, 2)) {
+        std::vector<Luau::ModuleName> allDirtyModules;
+        for (const std::string& moduleName : ws->seenModules) {
+            std::vector<Luau::ModuleName> dirtyModules;
+            ws->frontend->markDirty(moduleName, &dirtyModules);
+            allDirtyModules.insert(allDirtyModules.end(), dirtyModules.begin(), dirtyModules.end());
+        }
+        analysis_workspace_push_dirty_modules(L, allDirtyModules);
+        return 1;
+    }
+    return 0;
+}
+
+static int analysis_workspace_reconfigure(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    Luau::Mode mode = parse_mode_opt(L, 2, ws->mode);
+    std::optional<Luau::SolverMode> solverMode = parse_solver_opt(L, 2);
+    if (!solverMode) solverMode = ws->solverMode;
+    bool retainFullTypeGraphs =
+        analysis_bool_field(L, 2, "retainFullTypeGraphs", ws->checkOptions.retainFullTypeGraphs);
+
+    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
+
+    ws->mode = mode;
+    ws->solverMode = solverMode;
+    ws->checkOptions.retainFullTypeGraphs = retainFullTypeGraphs;
+    ws->checkOptions.runLintChecks = true;
+    ws->configResolver.defaultMode = mode;
+    ws->configResolver.clearCache();
+    analysis_workspace_rebuild_frontend(ws);
+    return 0;
+}
+
+static int analysis_workspace_loadDefinitions(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    int n = (int)lua_objlen(L, 2);
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(L, 2, i);
+        std::string source;
+        std::string name = "@workspace-def" + std::to_string(ws->definitions.size() + 1);
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, -1, &len);
+            source.assign(s, len);
+        } else if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "source");
+            size_t len = 0;
+            const char* s = luaL_checklstring(L, -1, &len);
+            source.assign(s, len);
+            lua_pop(L, 1);
+
+            lua_getfield(L, -1, "name");
+            if (lua_isstring(L, -1)) name = lua_tostring(L, -1);
+            lua_pop(L, 1);
+        } else {
+            lua_pop(L, 1);
+            luaL_error(L,
+                       "definition entry must be a string or { source = string, name = string? }");
+        }
+
+        ws->definitions.emplace_back(name, source);
+        AnalysisLoadedDefinition state;
+        load_workspace_definition(*ws->frontend, source, name, &state);
+        ws->loadedDefinitions.push_back(std::move(state));
+        lua_pop(L, 1);
+    }
+    ws->frontend->clearStats();
+    return 0;
+}
+
+static int analysis_workspace_replaceDefinitions(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    ws->definitions.clear();
+    luaL_checktype(L, 2, LUA_TTABLE);
+    int n = (int)lua_objlen(L, 2);
+    for (int i = 1; i <= n; ++i) {
+        lua_rawgeti(L, 2, i);
+        std::string source;
+        std::string name = "@workspace-def" + std::to_string(ws->definitions.size() + 1);
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, -1, &len);
+            source.assign(s, len);
+        } else if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "source");
+            size_t len = 0;
+            const char* s = luaL_checklstring(L, -1, &len);
+            source.assign(s, len);
+            lua_pop(L, 1);
+
+            lua_getfield(L, -1, "name");
+            if (lua_isstring(L, -1)) name = lua_tostring(L, -1);
+            lua_pop(L, 1);
+        } else {
+            lua_pop(L, 1);
+            luaL_error(L,
+                       "definition entry must be a string or { source = string, name = string? }");
+        }
+        ws->definitions.emplace_back(std::move(name), std::move(source));
+        lua_pop(L, 1);
+    }
+    analysis_workspace_rebuild_frontend(ws);
+    return 0;
+}
+
+static int analysis_workspace_definitionAt(lua_State* L);
+
+static int analysis_workspace_typeDefinitionAt(lua_State* L) {
+    lua_createtable(L, 0, 1);
+    lua_pushboolean(L, true);
+    lua_setfield(L, -2, "typeDefinition");
+    lua_replace(L, 5);
+    return analysis_workspace_definitionAt(L);
+}
+
+static int analysis_workspace_definitionPackages(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    lua_createtable(L, (int)ws->definitions.size(), 0);
+    for (size_t i = 0; i < ws->definitions.size(); ++i) {
+        lua_createtable(L, 0, 2);
+        lua_pushlstring(L, ws->definitions[i].first.data(), ws->definitions[i].first.size());
+        lua_setfield(L, -2, "name");
+        lua_pushinteger(L, (lua_Integer)ws->definitions[i].second.size());
+        lua_setfield(L, -2, "size");
+        lua_pushboolean(
+            L, i < ws->loadedDefinitions.size() && ws->loadedDefinitions[i].module != nullptr);
+        lua_setfield(L, -2, "loaded");
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    return 1;
+}
+
+static int analysis_workspace_modulePath(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = luaL_checkstring(L, 2);
+    std::string readable = ws->frontend->fileResolver->getHumanReadableModuleName(moduleName);
+    if (readable.empty()) readable = moduleName;
+    lua_pushlstring(L, readable.data(), readable.size());
+    return 1;
+}
+
+static int analysis_workspace_cancelActive(lua_State* L) {
+    Luau::FrontendCancellationToken* token =
+        g_active_analysis_cancellation_token.load(std::memory_order_acquire);
+    if (token) {
+        token->cancel();
+        lua_pushboolean(L, true);
+    } else {
+        lua_pushboolean(L, false);
+    }
+    return 1;
+}
+
+static int analysis_workspace_completionInfo(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+    bool detailed = analysis_bool_field(L, 5, "detailed", true);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    Luau::AutocompleteResult acResult = Luau::autocomplete(*ws->frontend, moduleName, pos, nullptr);
+    analysis_push_autocomplete_result(L, acResult, detailed);
+    return 1;
+}
+
+static void analysis_push_symbol_result(
+    lua_State* L, Luau::Frontend& frontend, const Luau::ModuleName& moduleName, const char* kind,
+    const char* name, const Luau::Location& location, std::optional<Luau::TypeId> type,
+    std::optional<std::string> documentationSymbol = std::nullopt) {
+    lua_createtable(L, 0, 8);
+    lua_pushstring(L, kind);
+    lua_setfield(L, -2, "kind");
+    if (name) {
+        lua_pushstring(L, name);
+        lua_setfield(L, -2, "name");
+    }
+    analysis_push_module_location(L, frontend, moduleName, location);
+    lua_setfield(L, -2, "target");
+    if (type) {
+        Luau::ToStringOptions o = analysis_type_to_string_options();
+        std::string display = Luau::toString(*type, o);
+        lua_pushlstring(L, display.data(), display.size());
+        lua_setfield(L, -2, "type");
+        AnalysisTypeSerdeCtx ctx;
+        analysis_push_type_id(L, *type, ctx, 0);
+        lua_setfield(L, -2, "typeDetail");
+        if (!documentationSymbol) {
+            documentationSymbol = Luau::follow(*type)->documentationSymbol;
+        }
+    }
+    if (documentationSymbol) {
+        lua_pushlstring(L, documentationSymbol->data(), documentationSymbol->size());
+        lua_setfield(L, -2, "documentationSymbol");
+    }
+}
+
+static int analysis_workspace_symbolAt(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+    bool forAutocomplete = analysis_bool_field(L, 5, "forAutocomplete", true);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, forAutocomplete, true, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    if (auto binding = Luau::findBindingAtPosition(*m, *sm, pos)) {
+        analysis_push_symbol_result(L, *ws->frontend, moduleName, "binding", nullptr,
+                                    binding->location, binding->typeId,
+                                    binding->documentationSymbol);
+        return 1;
+    }
+
+    Luau::ExprOrLocal exprOrLocal = Luau::findExprOrLocalAtPosition(*sm, pos);
+    if (Luau::AstLocal* local = exprOrLocal.getLocal()) {
+        auto scope = Luau::findScopeAtPosition(*m, pos);
+        std::optional<Luau::TypeId> ty = scope ? scope->lookup(local) : std::nullopt;
+        analysis_push_symbol_result(L, *ws->frontend, moduleName, "local", local->name.value,
+                                    local->location, ty);
+        return 1;
+    }
+
+    if (Luau::AstExpr* expr = exprOrLocal.getExpr()) {
+        std::optional<Luau::AstName> name = exprOrLocal.getName();
+        std::optional<Luau::TypeId> ty;
+        if (auto found = m->astTypes.find(expr)) ty = *found;
+        analysis_push_symbol_result(L, *ws->frontend, moduleName, "expression",
+                                    name ? name->value : nullptr, expr->location, ty);
+        return 1;
+    }
+
+    if (Luau::AstNode* node = analysis_find_node_or_type_at_position(*sm, pos, true)) {
+        if (auto typeRef = node->as<Luau::AstTypeReference>()) {
+            auto scope = Luau::findScopeAtPosition(*m, pos);
+            std::optional<Luau::TypeFun> typeFun;
+            if (scope) {
+                if (typeRef->prefix)
+                    typeFun =
+                        scope->lookupImportedType(typeRef->prefix->value, typeRef->name.value);
+                else
+                    typeFun = scope->lookupType(typeRef->name.value);
+            }
+            analysis_push_symbol_result(
+                L, *ws->frontend, moduleName, "type", typeRef->name.value, typeRef->nameLocation,
+                typeFun ? std::optional<Luau::TypeId>(typeFun->type) : std::nullopt);
+            return 1;
+        }
+    }
+
+    lua_pushnil(L);
+    return 1;
+}
+
+static int analysis_workspace_hoverInfo(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+    bool forAutocomplete = analysis_bool_field(L, 5, "forAutocomplete", true);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, forAutocomplete, true, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    if (Luau::isWithinComment(*sm, pos)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    lua_createtable(L, 0, 5);
+    if (analysis_push_type_at_from_checked_module(L, *m, *sm, pos, true)) {
+        lua_setfield(L, -2, "type");
+    }
+    if (auto doc = Luau::getDocumentationSymbolAtPosition(*sm, *m, pos)) {
+        std::string symbol = std::string(*doc);
+        lua_pushlstring(L, symbol.data(), symbol.size());
+        lua_setfield(L, -2, "documentationSymbol");
+    }
+    if (Luau::AstNode* node = analysis_find_node_or_type_at_position(*sm, pos, true)) {
+        analysis_push_location(L, node->location);
+        lua_setfield(L, -2, "location");
+    }
+    return 1;
+}
+
+static int analysis_workspace_definitionAt(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+    bool typeDefinition = analysis_bool_field(L, 5, "typeDefinition", false);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    std::vector<std::pair<Luau::ModuleName, Luau::Location>> results;
+    if (!typeDefinition) {
+        if (auto binding = Luau::findBindingAtPosition(*m, *sm, pos)) {
+            if (!(binding->location.begin == Luau::Position{ 0, 0 } &&
+                  binding->location.end == Luau::Position{ 0, 0 })) {
+                results.push_back({ moduleName, binding->location });
+            }
+        }
+    }
+
+    if (results.empty()) {
+        if (auto ty = Luau::findTypeAtPosition(*m, *sm, pos)) {
+            auto loc = analysis_type_definition_location(*ty);
+            auto defModule = analysis_type_definition_module(*ty).value_or(moduleName);
+            if (loc) results.push_back({ defModule, *loc });
+        }
+    }
+
+    if (results.empty()) {
+        if (Luau::AstNode* node = analysis_find_node_or_type_at_position(*sm, pos, true)) {
+            if (auto typeRef = node->as<Luau::AstTypeReference>()) {
+                auto scope = Luau::findScopeAtPosition(*m, pos);
+                if (scope) {
+                    if (typeRef->prefix) {
+                        if (auto imported = scope->importedModules.find(typeRef->prefix->value);
+                            imported != scope->importedModules.end()) {
+                            if (Luau::ModulePtr importedModule =
+                                    ws->frontend->moduleResolver.getModule(imported->second)) {
+                                auto it =
+                                    importedModule->exportedTypeBindings.find(typeRef->name.value);
+                                if (it != importedModule->exportedTypeBindings.end() &&
+                                    it->second.definitionLocation)
+                                    results.push_back(
+                                        { imported->second, *it->second.definitionLocation });
+                            }
+                        }
+                    } else if (auto typeFun = scope->lookupType(typeRef->name.value);
+                               typeFun && typeFun->definitionLocation) {
+                        results.push_back({ moduleName, *typeFun->definitionLocation });
+                    }
+                }
+            }
+        }
+    }
+
+    lua_createtable(L, (int)results.size(), 0);
+    for (size_t i = 0; i < results.size(); ++i) {
+        analysis_push_module_location(L, *ws->frontend, results[i].first, results[i].second);
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    return 1;
+}
+
+static int analysis_workspace_resolveRequireAt(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, false, false, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    std::vector<Luau::AstNode*> ancestry = Luau::findAstAncestryOfPosition(*sm, pos);
+    for (auto it = ancestry.rbegin(); it != ancestry.rend(); ++it) {
+        if (auto call = (*it)->as<Luau::AstExprCall>()) {
+            if (auto func = call->func->as<Luau::AstExprGlobal>();
+                func && func->name == "require" && call->args.size == 1) {
+                if (auto info = ws->frontend->moduleResolver.resolveModuleInfo(moduleName, *call)) {
+                    lua_createtable(L, 0, 4);
+                    lua_pushlstring(L, info->name.data(), info->name.size());
+                    lua_setfield(L, -2, "moduleName");
+                    std::string readable =
+                        ws->frontend->fileResolver->getHumanReadableModuleName(info->name);
+                    if (!readable.empty()) {
+                        lua_pushlstring(L, readable.data(), readable.size());
+                        lua_setfield(L, -2, "humanReadableName");
+                    }
+                    analysis_push_location(L, call->args.data[0]->location);
+                    lua_setfield(L, -2, "requireLocation");
+                    return 1;
+                }
+            }
+        }
+    }
+
+    lua_pushnil(L);
+    return 1;
+}
+
+static int analysis_workspace_referencesAt(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+    bool includeDeclaration = analysis_bool_field(L, 5, "includeDeclaration", true);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    std::vector<Luau::Location> locations;
+    Luau::ExprOrLocal exprOrLocal = Luau::findExprOrLocalAtPosition(*sm, pos);
+    if (Luau::AstLocal* local = exprOrLocal.getLocal()) {
+        AnalysisFindSymbolReferences finder{ Luau::Symbol(local) };
+        sm->root->visit(&finder);
+        locations = std::move(finder.result);
+    } else if (Luau::AstExpr* expr = exprOrLocal.getExpr()) {
+        if (auto localExpr = expr->as<Luau::AstExprLocal>()) {
+            AnalysisFindSymbolReferences finder{ Luau::Symbol(localExpr->local) };
+            sm->root->visit(&finder);
+            locations = std::move(finder.result);
+        } else if (auto globalExpr = expr->as<Luau::AstExprGlobal>()) {
+            AnalysisFindSymbolReferences finder{ Luau::Symbol(globalExpr->name) };
+            sm->root->visit(&finder);
+            locations = std::move(finder.result);
+        }
+    }
+
+    if (locations.empty()) {
+        if (Luau::AstNode* node = analysis_find_node_or_type_at_position(*sm, pos, true)) {
+            if (auto typeRef = node->as<Luau::AstTypeReference>()) {
+                AnalysisFindTypeReferences finder{ typeRef->name.value,
+                                                   typeRef->prefix ? std::optional<Luau::Name>(
+                                                                         typeRef->prefix->value)
+                                                                   : std::nullopt };
+                sm->root->visit(&finder);
+                locations = std::move(finder.result);
+            }
+        }
+    }
+
+    if (!includeDeclaration && !locations.empty()) {
+        locations.erase(
+            std::remove_if(locations.begin(), locations.end(),
+                           [&](const Luau::Location& loc) { return loc.containsClosed(pos); }),
+            locations.end());
+    }
+
+    analysis_push_location_array(L, *ws->frontend, moduleName, locations);
+    return 1;
+}
+
+static int analysis_workspace_renameInfo(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    Luau::ExprOrLocal exprOrLocal = Luau::findExprOrLocalAtPosition(*sm, pos);
+    if (auto name = exprOrLocal.getName()) {
+        lua_createtable(L, 0, 4);
+        lua_pushboolean(L, true);
+        lua_setfield(L, -2, "canRename");
+        lua_pushstring(L, name->value);
+        lua_setfield(L, -2, "name");
+        if (auto loc = exprOrLocal.getLocation()) {
+            analysis_push_location(L, *loc);
+            lua_setfield(L, -2, "range");
+        }
+        lua_pushboolean(L,
+                        exprOrLocal.getExpr() && exprOrLocal.getExpr()->is<Luau::AstExprGlobal>());
+        lua_setfield(L, -2, "global");
+        return 1;
+    }
+
+    lua_pushnil(L);
+    return 1;
+}
+
+static void analysis_push_function_signature(lua_State* L, Luau::TypeId ty,
+                                             const Luau::FunctionType* ftv, Luau::ScopePtr scope) {
+    Luau::ToStringOptions opts = analysis_type_to_string_options();
+    opts.scope = scope;
+    std::string label = Luau::toString(ty, opts);
+    lua_createtable(L, 0, 5);
+    lua_pushlstring(L, label.data(), label.size());
+    lua_setfield(L, -2, "label");
+    lua_createtable(L, (int)ftv->argNames.size(), 0);
+    for (size_t i = 0; i < ftv->argNames.size(); ++i) {
+        lua_createtable(L, 0, 2);
+        if (ftv->argNames[i]) {
+            lua_pushlstring(L, ftv->argNames[i]->name.data(), ftv->argNames[i]->name.size());
+            lua_setfield(L, -2, "name");
+            analysis_push_location(L, ftv->argNames[i]->location);
+            lua_setfield(L, -2, "location");
+        }
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    lua_setfield(L, -2, "parameters");
+    if (ftv->definition) {
+        if (ftv->definition->definitionModuleName) {
+            lua_pushlstring(L, ftv->definition->definitionModuleName->data(),
+                            ftv->definition->definitionModuleName->size());
+            lua_setfield(L, -2, "definitionModuleName");
+        }
+        analysis_push_location(L, ftv->definition->definitionLocation);
+        lua_setfield(L, -2, "definitionLocation");
+    }
+    AnalysisTypeSerdeCtx ctx;
+    analysis_push_type_id(L, ty, ctx, 0);
+    lua_setfield(L, -2, "typeDetail");
+}
+
+static int analysis_workspace_signatureHelp(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+    Luau::Position pos = analysis_position_arg(L, 3, 4);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    Luau::AstExprCall* call = nullptr;
+    std::vector<Luau::AstNode*> ancestry = Luau::findAstAncestryOfPosition(*sm, pos);
+    for (auto it = ancestry.rbegin(); it != ancestry.rend(); ++it) {
+        if ((call = (*it)->as<Luau::AstExprCall>())) break;
+    }
+    if (!call) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    int activeParameter = 0;
+    for (size_t i = 0; i < call->args.size; ++i) {
+        if (call->args.data[i]->location.end <= pos) activeParameter = (int)i + 1;
+    }
+
+    auto scope = Luau::findScopeAtPosition(*m, pos);
+    lua_createtable(L, 0, 4);
+    lua_pushinteger(L, activeParameter);
+    lua_setfield(L, -2, "activeParameter");
+    analysis_push_location(L, call->location);
+    lua_setfield(L, -2, "callLocation");
+    lua_createtable(L, 0, 0);
+    int n = 1;
+
+    auto addType = [&](Luau::TypeId ty) {
+        ty = Luau::follow(ty);
+        if (auto ftv = Luau::get<Luau::FunctionType>(ty)) {
+            analysis_push_function_signature(L, ty, ftv, scope);
+            lua_rawseti(L, -2, n++);
+        } else if (auto itv = Luau::get<Luau::IntersectionType>(ty)) {
+            for (Luau::TypeId part : itv->parts) {
+                if (auto ftv = Luau::get<Luau::FunctionType>(Luau::follow(part))) {
+                    analysis_push_function_signature(L, part, ftv, scope);
+                    lua_rawseti(L, -2, n++);
+                }
+            }
+        }
+    };
+
+    if (auto ty = m->astOriginalCallTypes.find(call->func))
+        addType(*ty);
+    else if (auto ty = m->astTypes.find(call->func))
+        addType(*ty);
+    lua_setfield(L, -2, "signatures");
+    return 1;
+}
+
+static bool analysis_inlay_equals_lower(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ac = static_cast<unsigned char>(a[i]);
+        unsigned char bc = static_cast<unsigned char>(b[i]);
+        if (std::tolower(ac) != std::tolower(bc)) return false;
+    }
+
+    return true;
+}
+
+static std::optional<std::string> analysis_inlay_argument_name(const Luau::AstExpr* expr) {
+    while (auto group = expr->as<Luau::AstExprGroup>()) expr = group->expr;
+
+    if (auto local = expr->as<Luau::AstExprLocal>()) return local->local->name.value;
+
+    if (auto global = expr->as<Luau::AstExprGlobal>()) return global->name.value;
+
+    if (auto index = expr->as<Luau::AstExprIndexName>()) return index->index.value;
+
+    return std::nullopt;
+}
+
+static const Luau::FunctionType* analysis_inlay_function_type(Luau::TypeId ty) {
+    ty = Luau::follow(ty);
+
+    if (auto ftv = Luau::get<Luau::FunctionType>(ty)) return ftv;
+
+    if (auto itv = Luau::get<Luau::IntersectionType>(ty)) {
+        for (Luau::TypeId part : itv->parts) {
+            if (auto ftv = Luau::get<Luau::FunctionType>(Luau::follow(part))) return ftv;
+        }
+    }
+
+    return nullptr;
+}
+
+static const Luau::FunctionType* analysis_inlay_call_function_type(Luau::Module& module,
+                                                                   const Luau::AstExprCall* call) {
+    if (auto ty = module.astOriginalCallTypes.find(call->func)) {
+        if (auto ftv = analysis_inlay_function_type(*ty)) return ftv;
+    }
+
+    if (auto ty = module.astTypes.find(call->func)) return analysis_inlay_function_type(*ty);
+
+    return nullptr;
+}
+
+struct AnalysisInlayHintVisitor : public Luau::AstVisitor {
+    lua_State* L;
+    Luau::Module& module;
+    int hintsIndex;
+    bool facts;
+    int count = 0;
+
+    AnalysisInlayHintVisitor(lua_State* L, Luau::Module& module, int hintsIndex, bool facts)
+        : L(L), module(module), hintsIndex(hintsIndex), facts(facts) {}
+
+    void setStringField(const char* key, const std::string& value) {
+        lua_pushlstring(L, value.data(), value.size());
+        lua_setfield(L, -2, key);
+    }
+
+    void setBoolField(const char* key, bool value) {
+        lua_pushboolean(L, value);
+        lua_setfield(L, -2, key);
+    }
+
+    void pushHintAtPosition(const Luau::Position& position, const char* kind,
+                            const std::string& label) {
+        lua_createtable(L, 0, 3);
+        analysis_push_position(L, position);
+        lua_setfield(L, -2, "position");
+        lua_pushstring(L, kind);
+        lua_setfield(L, -2, "kind");
+        lua_pushlstring(L, label.data(), label.size());
+        lua_setfield(L, -2, "label");
+        lua_rawseti(L, hintsIndex, ++count);
+    }
+
+    void pushHint(const Luau::Location& loc, const char* kind, const std::string& label) {
+        pushHintAtPosition(loc.end, kind, label);
+    }
+
+    void pushTypeFact(const Luau::Position& position, const char* source, const std::string& name,
+                      bool annotated, const std::string& type) {
+        lua_createtable(L, 0, 7);
+        analysis_push_position(L, position);
+        lua_setfield(L, -2, "position");
+        lua_pushstring(L, "Type");
+        lua_setfield(L, -2, "kind");
+        setStringField("label", ": " + type);
+        lua_pushstring(L, source);
+        lua_setfield(L, -2, "source");
+        setStringField("name", name);
+        setStringField("type", type);
+        setBoolField("annotated", annotated);
+        lua_rawseti(L, hintsIndex, ++count);
+    }
+
+    void pushCallParameterFact(const Luau::Position& position, const std::string& parameterName,
+                               const std::optional<std::string>& argumentName, bool redundant) {
+        lua_createtable(L, 0, 8);
+        analysis_push_position(L, position);
+        lua_setfield(L, -2, "position");
+        lua_pushstring(L, "Parameter");
+        lua_setfield(L, -2, "kind");
+        setStringField("label", parameterName + ":");
+        lua_pushstring(L, "callParameter");
+        lua_setfield(L, -2, "source");
+        setStringField("parameterName", parameterName);
+        if (argumentName) setStringField("argumentName", *argumentName);
+        setBoolField("redundant", redundant);
+        lua_rawseti(L, hintsIndex, ++count);
+    }
+
+    bool visit(Luau::AstStatLocal* stat) override {
+        if (!facts) return true;
+
+        auto scope = Luau::findScopeAtPosition(module, stat->location.begin);
+        if (!scope) return true;
+
+        for (Luau::AstLocal* local : stat->vars) {
+            if (auto ty = scope->lookup(local)) {
+                Luau::ToStringOptions opts = analysis_type_to_string_options();
+                opts.scope = scope;
+                pushTypeFact(local->location.end, "local", local->name.value,
+                             local->annotation != nullptr, Luau::toString(*ty, opts));
+            }
+        }
+
+        return true;
+    }
+
+    bool visit(Luau::AstExprFunction* fn) override {
+        auto scope = Luau::findScopeAtPosition(module, fn->location.begin);
+        auto fnTy = module.astTypes.find(fn);
+        const Luau::FunctionType* ftv = fnTy ? analysis_inlay_function_type(*fnTy) : nullptr;
+
+        Luau::TypePackIterator argIt = ftv ? Luau::begin(ftv->argTypes) : Luau::TypePackIterator{};
+        Luau::TypePackIterator argEnd = ftv ? Luau::end(ftv->argTypes) : Luau::TypePackIterator{};
+        if (ftv && ftv->hasSelf && argIt != argEnd) ++argIt;
+
+        for (Luau::AstLocal* local : fn->args) {
+            std::optional<Luau::TypeId> ty;
+
+            if (ftv && argIt != argEnd) {
+                ty = *argIt;
+                ++argIt;
+            } else if (scope) {
+                ty = scope->lookup(local);
+            }
+
+            if (ty) {
+                Luau::ToStringOptions opts = analysis_type_to_string_options();
+                opts.scope = scope;
+                std::string type = Luau::toString(*ty, opts);
+                if (facts) {
+                    pushTypeFact(local->location.end, "functionParameter", local->name.value,
+                                 local->annotation != nullptr, type);
+                } else if (!local->annotation) {
+                    pushHint(local->location, "Type", ": " + type);
+                }
+            }
+        }
+
+        if (ftv && fn->argLocation && !Luau::isEmpty(ftv->retTypes) &&
+            (facts || !fn->returnAnnotation)) {
+            Luau::ToStringOptions opts = analysis_type_to_string_options();
+            opts.scope = scope;
+            std::string type = Luau::toString(ftv->retTypes, opts);
+            if (facts)
+                pushTypeFact(fn->argLocation->end, "functionReturn", "",
+                             fn->returnAnnotation != nullptr, type);
+            else
+                pushHintAtPosition(fn->argLocation->end, "Type", ": " + type);
+        }
+
+        return true;
+    }
+
+    bool visit(Luau::AstExprCall* call) override {
+        const Luau::FunctionType* ftv = analysis_inlay_call_function_type(module, call);
+        if (!ftv || ftv->argNames.empty()) return true;
+
+        auto nameIt = ftv->argNames.begin();
+        if (call->self && nameIt != ftv->argNames.end()) ++nameIt;
+
+        for (Luau::AstExpr* arg : call->args) {
+            if (nameIt == ftv->argNames.end()) break;
+
+            if (*nameIt) {
+                std::string paramName = (*nameIt)->name;
+                bool redundant = false;
+                std::optional<std::string> argName = analysis_inlay_argument_name(arg);
+
+                if (argName && analysis_inlay_equals_lower(*argName, paramName)) redundant = true;
+
+                bool createHint = facts || (paramName != "_" && !redundant);
+
+                if (createHint) {
+                    if (facts)
+                        pushCallParameterFact(arg->location.begin, paramName, argName, redundant);
+                    else
+                        pushHintAtPosition(arg->location.begin, "Parameter", paramName + ":");
+                }
+            }
+
+            ++nameIt;
+        }
+
+        return true;
+    }
+};
+
+static int analysis_workspace_inlayHints(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    lua_createtable(L, 0, 0);
+    int hintsIndex = lua_absindex(L, -1);
+    AnalysisInlayHintVisitor visitor{ L, *m, hintsIndex, false };
+    sm->root->visit(&visitor);
+    return 1;
+}
+
+static int analysis_workspace_inlayHintFacts(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    lua_createtable(L, 0, 0);
+    int hintsIndex = lua_absindex(L, -1);
+    AnalysisInlayHintVisitor visitor{ L, *m, hintsIndex, true };
+    sm->root->visit(&visitor);
+    return 1;
+}
+
+struct AnalysisSemanticPropLookup {
+    Luau::TypeId baseTableTy;
+    Luau::Property property;
+};
+
+enum class AnalysisSemanticLocalInfo {
+    Self,
+    Parameter,
+};
+
+static std::vector<AnalysisSemanticPropLookup> analysis_lookup_prop(
+    const Luau::TypeId& parentType, const Luau::Name& name,
+    std::unordered_set<Luau::TypeId>& seen) {
+    if (!parentType || seen.find(parentType) != seen.end()) return {};
+    seen.insert(parentType);
+
+    if (auto ctv = Luau::get<Luau::ExternType>(parentType)) {
+        if (auto prop = Luau::lookupExternTypeProp(ctv, name))
+            return { AnalysisSemanticPropLookup{ parentType, *prop } };
+    } else if (auto tbl = Luau::get<Luau::TableType>(parentType)) {
+        auto it = tbl->props.find(name);
+        if (it != tbl->props.end()) return { AnalysisSemanticPropLookup{ parentType, it->second } };
+    } else if (auto mt = Luau::get<Luau::MetatableType>(parentType)) {
+        Luau::TypeId baseTableTy = Luau::follow(mt->table);
+        if (auto mtBaseTable = Luau::get<Luau::TableType>(baseTableTy)) {
+            auto it = mtBaseTable->props.find(name);
+            if (it != mtBaseTable->props.end())
+                return { AnalysisSemanticPropLookup{ baseTableTy, it->second } };
+        }
+
+        if (auto mtable = Luau::get<Luau::TableType>(Luau::follow(mt->metatable))) {
+            auto indexIt = mtable->props.find("__index");
+            if (indexIt != mtable->props.end() && indexIt->second.readTy) {
+                Luau::TypeId followed = Luau::follow(*indexIt->second.readTy);
+                if ((Luau::get<Luau::TableType>(followed) ||
+                     Luau::get<Luau::MetatableType>(followed)) &&
+                    followed != parentType)
+                    return analysis_lookup_prop(followed, name, seen);
+            }
+        }
+    } else if (auto i = Luau::get<Luau::IntersectionType>(parentType)) {
+        for (Luau::TypeId ty : i->parts) {
+            auto prop = analysis_lookup_prop(Luau::follow(ty), name, seen);
+            if (!prop.empty()) return prop;
+        }
+    } else if (auto u = Luau::get<Luau::UnionType>(parentType)) {
+        std::vector<AnalysisSemanticPropLookup> options;
+        for (Luau::TypeId ty : u->options) {
+            auto prop = analysis_lookup_prop(Luau::follow(ty), name, seen);
+            options.insert(options.end(), prop.begin(), prop.end());
+        }
+        return options;
+    }
+
+    return {};
+}
+
+static std::vector<AnalysisSemanticPropLookup> analysis_lookup_prop(const Luau::TypeId& parentType,
+                                                                    const Luau::Name& name) {
+    std::unordered_set<Luau::TypeId> seen;
+    return analysis_lookup_prop(parentType, name, seen);
+}
+
+static bool analysis_semantic_is_method(const Luau::FunctionType* ftv) {
+    if (ftv->hasSelf) return true;
+    if (!ftv->argNames.empty() && ftv->argNames[0] && ftv->argNames[0]->name == "self") return true;
+    return false;
+}
+
+static bool analysis_semantic_is_method(Luau::TypeId ty) {
+    auto ftv = Luau::get<Luau::FunctionType>(Luau::follow(ty));
+    return ftv && analysis_semantic_is_method(ftv);
+}
+
+static bool analysis_semantic_is_overloaded_method(Luau::TypeId ty) {
+    if (!Luau::get<Luau::IntersectionType>(Luau::follow(ty))) return false;
+    std::vector<Luau::TypeId> parts = Luau::flattenIntersection(ty);
+    return std::all_of(parts.begin(), parts.end(),
+                       [](Luau::TypeId part) { return analysis_semantic_is_method(part); });
+}
+
+static const char* analysis_semantic_infer_token_type(Luau::TypeId ty, const char* base) {
+    if (!ty) return base;
+
+    Luau::TypeId followedTy = Luau::follow(ty);
+    if (auto ftv = Luau::get<Luau::FunctionType>(followedTy))
+        return analysis_semantic_is_method(ftv) ? "method" : "function";
+    else if (Luau::get<Luau::IntersectionType>(followedTy)) {
+        if (analysis_semantic_is_overloaded_method(followedTy)) return "method";
+        if (Luau::isOverloadedFunction(followedTy)) return "function";
+    } else if (auto ttv = Luau::get<Luau::TableType>(followedTy)) {
+        if (ttv->name && ttv->name == "RBXScriptSignal") return "event";
+    }
+
+    return base;
+}
+
+static bool analysis_semantic_is_metamethod(const Luau::Name& name) {
+    return name == "__index" || name == "__newindex" || name == "__call" || name == "__concat" ||
+           name == "__unm" || name == "__add" || name == "__sub" || name == "__mul" ||
+           name == "__div" || name == "__mod" || name == "__pow" || name == "__tostring" ||
+           name == "__metatable" || name == "__eq" || name == "__lt" || name == "__le" ||
+           name == "__mode" || name == "__iter" || name == "__len";
+}
+
+static void analysis_semantic_fill_builtin_globals(
+    std::unordered_map<Luau::AstName, Luau::TypeId>& builtins, const Luau::AstNameTable& names,
+    const Luau::ScopePtr& env) {
+    Luau::ScopePtr current = env;
+    while (current) {
+        for (auto& [global, binding] : current->bindings) {
+            Luau::AstName name = names.get(global.c_str());
+            if (name.value) builtins.insert_or_assign(name, binding.typeId);
+        }
+        current = current->parent;
+    }
+}
+
+struct AnalysisSemanticTokenVisitor : public Luau::AstVisitor {
+    lua_State* L;
+    Luau::Module& module;
+    const std::unordered_map<Luau::AstName, Luau::TypeId>& builtinGlobals;
+    int tokenIndex;
+    int count = 0;
+    std::unordered_map<Luau::AstLocal*, AnalysisSemanticLocalInfo> localMap;
+    std::unordered_set<Luau::AstType*> syntheticTypes;
+
+    AnalysisSemanticTokenVisitor(
+        lua_State* L, Luau::Module& module,
+        const std::unordered_map<Luau::AstName, Luau::TypeId>& builtinGlobals, int tokenIndex)
+        : L(L), module(module), builtinGlobals(builtinGlobals), tokenIndex(tokenIndex) {}
+
+    void pushToken(const Luau::Location& loc, const char* type, const char* name = nullptr,
+                   std::initializer_list<const char*> modifiers = {}) {
+        lua_createtable(L, 0, 5);
+        analysis_push_location(L, loc);
+        lua_setfield(L, -2, "location");
+        lua_pushstring(L, type);
+        lua_setfield(L, -2, "type");
+        if (name) {
+            lua_pushstring(L, name);
+            lua_setfield(L, -2, "name");
+        }
+        if (modifiers.size() > 0) {
+            lua_createtable(L, (int)modifiers.size(), 0);
+            int i = 1;
+            for (const char* modifier : modifiers) {
+                lua_pushstring(L, modifier);
+                lua_rawseti(L, -2, i++);
+            }
+            lua_setfield(L, -2, "modifiers");
+        }
+        lua_rawseti(L, tokenIndex, ++count);
+    }
+
+    void pushToken(const Luau::Location& loc, const char* type, const Luau::AstArray<char>& name,
+                   std::initializer_list<const char*> modifiers = {}) {
+        lua_createtable(L, 0, 5);
+        analysis_push_location(L, loc);
+        lua_setfield(L, -2, "location");
+        lua_pushstring(L, type);
+        lua_setfield(L, -2, "type");
+        lua_pushlstring(L, name.data, name.size);
+        lua_setfield(L, -2, "name");
+        if (modifiers.size() > 0) {
+            lua_createtable(L, (int)modifiers.size(), 0);
+            int i = 1;
+            for (const char* modifier : modifiers) {
+                lua_pushstring(L, modifier);
+                lua_rawseti(L, -2, i++);
+            }
+            lua_setfield(L, -2, "modifiers");
+        }
+        lua_rawseti(L, tokenIndex, ++count);
+    }
+
+    bool visit(Luau::AstTypeTable* table) override {
+        if (table->indexer &&
+            table->indexer->indexType->location == table->indexer->resultType->location)
+            syntheticTypes.emplace(table->indexer->indexType);
+        return true;
+    }
+
+    bool visit(Luau::AstTypeUnion* unionType) override {
+        for (Luau::AstType* ty : unionType->types) {
+            if (auto ref = ty->as<Luau::AstTypeReference>()) {
+                if (!ref->prefix && !ref->hasParameterList && ref->name == "nil" &&
+                    ref->location.end.column == ref->location.begin.column + 1)
+                    syntheticTypes.emplace(ref);
+            }
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstTypeReference* ref) override {
+        if (syntheticTypes.find(ref) != syntheticTypes.end()) return false;
+        if (ref->prefix && ref->prefixLocation)
+            pushToken(*ref->prefixLocation, "namespace", ref->prefix->value);
+        pushToken(ref->nameLocation, "type", ref->name.value);
+        return true;
+    }
+
+    bool visit(Luau::AstTypePackGeneric* type) override {
+        pushToken(type->location, "namespace", type->genericName.value);
+        return true;
+    }
+
+    bool visit(Luau::AstStatLocal* stat) override {
+        auto scope = Luau::findScopeAtPosition(module, stat->location.begin);
+        for (Luau::AstLocal* local : stat->vars) {
+            const char* type = "variable";
+            if (scope) {
+                if (auto ty = scope->lookup(local))
+                    type = analysis_semantic_infer_token_type(*ty, "variable");
+            }
+            pushToken(local->location, type, local->name.value);
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstStatLocalFunction* fn) override {
+        pushToken(fn->name->location, "function", fn->name->name.value);
+        return true;
+    }
+
+    bool visit(Luau::AstExprFunction* fn) override {
+        if (fn->self) localMap.insert_or_assign(fn->self, AnalysisSemanticLocalInfo::Self);
+
+        bool first = true;
+        for (Luau::AstLocal* local : fn->args) {
+            if (first && !fn->self && local->name == "self") {
+                pushToken(local->location, "property", local->name.value, { "defaultLibrary" });
+                localMap.insert_or_assign(local, AnalysisSemanticLocalInfo::Self);
+            } else {
+                pushToken(local->location, "parameter", local->name.value);
+                localMap.insert_or_assign(local, AnalysisSemanticLocalInfo::Parameter);
+            }
+            first = false;
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstExprLocal* local) override {
+        const char* defaultType = "variable";
+        auto localInfo = localMap.find(local->local);
+        if (localInfo != localMap.end()) {
+            if (localInfo->second == AnalysisSemanticLocalInfo::Self) {
+                pushToken(local->location, "property", local->local->name.value,
+                          { "defaultLibrary" });
+                return true;
+            }
+            defaultType = "parameter";
+        }
+
+        const char* type = defaultType;
+        if (auto ty = module.astTypes.find(local))
+            type = analysis_semantic_infer_token_type(*ty, defaultType);
+
+        pushToken(local->location, type, local->local->name.value);
+        return true;
+    }
+
+    bool visit(Luau::AstExprGlobal* global) override {
+        auto builtin = builtinGlobals.find(global->name);
+        if (builtin != builtinGlobals.end() && std::strlen(global->name.value) > 0) {
+            if (global->name == "Enum")
+                pushToken(global->location, "enum", global->name.value, { "defaultLibrary" });
+            else if (std::isupper(static_cast<unsigned char>(global->name.value[0])))
+                pushToken(global->location, "class", global->name.value, { "defaultLibrary" });
+            else
+                pushToken(global->location,
+                          analysis_semantic_infer_token_type(builtin->second, "variable"),
+                          global->name.value, { "defaultLibrary", "readonly" });
+        } else {
+            const char* type = "variable";
+            if (auto ty = module.astTypes.find(global))
+                type = analysis_semantic_infer_token_type(*ty, "variable");
+            pushToken(global->location, type, global->name.value);
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstExprIndexName* index) override {
+        auto parentTy = module.astTypes.find(index->expr);
+        if (!parentTy) return true;
+
+        bool parentIsBuiltin = false;
+        bool parentIsEnum = false;
+        if (auto global = index->expr->as<Luau::AstExprGlobal>()) {
+            parentIsBuiltin = builtinGlobals.find(global->name) != builtinGlobals.end();
+            parentIsEnum = parentIsBuiltin && global->name == "Enum";
+        }
+
+        auto propInformation = analysis_lookup_prop(Luau::follow(*parentTy), index->index.value);
+        if (propInformation.size() == 1 && propInformation[0].property.readTy) {
+            const Luau::Property& prop = propInformation[0].property;
+            const char* defaultType = "property";
+            if (parentIsEnum)
+                defaultType = "enum";
+            else if (Luau::hasTag(prop, "EnumItem"))
+                defaultType = "enumMember";
+
+            const char* type = analysis_semantic_infer_token_type(*prop.readTy, defaultType);
+            if (parentIsBuiltin)
+                pushToken(index->indexLocation, type, index->index.value,
+                          { "defaultLibrary", "readonly" });
+            else if (analysis_semantic_is_metamethod(index->index.value))
+                pushToken(index->indexLocation, type, index->index.value, { "defaultLibrary" });
+            else
+                pushToken(index->indexLocation, type, index->index.value);
+        }
+
+        return true;
+    }
+
+    bool visit(Luau::AstExprTable* tbl) override {
+        for (const Luau::AstExprTable::Item& item : tbl->items) {
+            if (item.kind == Luau::AstExprTable::Item::Kind::Record) {
+                if (auto ty = module.astTypes.find(item.value)) {
+                    const char* type = analysis_semantic_infer_token_type(*ty, "property");
+                    if (auto key = item.key->as<Luau::AstExprConstantString>())
+                        pushToken(item.key->location, type, key->value);
+                    else
+                        pushToken(item.key->location, type);
+                }
+            }
+        }
+        return true;
+    }
+
+    bool visit(Luau::AstStatTypeAlias* alias) override {
+        pushToken(alias->nameLocation, "type", alias->name.value);
+        return true;
+    }
+
+    bool visit(Luau::AstStatBlock* block) override {
+        for (Luau::AstStat* stat : block->body) stat->visit(this);
+        return false;
+    }
+};
+
+static int analysis_workspace_semanticTokens(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    Luau::SourceModule* sm = nullptr;
+    Luau::ModulePtr m;
+    if (!analysis_workspace_check_for_query(L, ws, moduleName, true, true, sm, m)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    lua_createtable(L, 0, 0);
+    int tokenIndex = lua_absindex(L, -1);
+    std::unordered_map<Luau::AstName, Luau::TypeId> builtinGlobals;
+    analysis_semantic_fill_builtin_globals(builtinGlobals, *sm->names,
+                                           ws->frontend->globals.globalScope);
+    AnalysisSemanticTokenVisitor visitor{ L, *m, builtinGlobals, tokenIndex };
+    sm->root->visit(&visitor);
+    return 1;
+}
+
+static int analysis_workspace_requireGraph(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::optional<std::string> root;
+    if (!lua_isnoneornil(L, 2)) root = analysis_workspace_module_name_arg(L, 2);
+
+    std::vector<Luau::ModuleName> modules;
+    if (root)
+        modules.push_back(*root);
+    else {
+        for (const auto& [moduleName, _] : ws->frontend->sourceNodes) modules.push_back(moduleName);
+        for (const std::string& moduleName : ws->seenModules) modules.push_back(moduleName);
+    }
+    std::sort(modules.begin(), modules.end());
+    modules.erase(std::unique(modules.begin(), modules.end()), modules.end());
+
+    lua_createtable(L, 0, 2);
+    lua_createtable(L, (int)modules.size(), 0);
+    for (size_t i = 0; i < modules.size(); ++i) {
+        lua_pushlstring(L, modules[i].data(), modules[i].size());
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    lua_setfield(L, -2, "nodes");
+
+    lua_createtable(L, 0, 0);
+    int edgeIndex = 1;
+    for (const Luau::ModuleName& from : modules) {
+        auto it = ws->frontend->sourceNodes.find(from);
+        if (it == ws->frontend->sourceNodes.end() || !it->second) continue;
+        for (const Luau::ModuleName& to : it->second->requireSet) {
+            lua_createtable(L, 0, 2);
+            lua_pushlstring(L, from.data(), from.size());
+            lua_setfield(L, -2, "from");
+            lua_pushlstring(L, to.data(), to.size());
+            lua_setfield(L, -2, "to");
+            lua_rawseti(L, -2, edgeIndex++);
+        }
+    }
+    lua_setfield(L, -2, "edges");
+    return 1;
+}
+
+static const char* analysis_comment_type_to_string(Luau::Lexeme::Type type) {
+    switch (type) {
+        case Luau::Lexeme::Comment:
+            return "line";
+        case Luau::Lexeme::BlockComment:
+            return "block";
+        case Luau::Lexeme::BrokenComment:
+            return "broken";
+        default:
+            return "unknown";
+    }
+}
+
+static int analysis_workspace_comments(lua_State* L) {
+    AnalysisWorkspace* ws = analysis_check_workspace(L, 1);
+    std::string moduleName = analysis_workspace_module_name_arg(L, 2);
+
+    try {
+        ws->frontend->parse(moduleName);
+        ws->seenModules.insert(moduleName);
+    } catch (...) {
+        lua_createtable(L, 0, 2);
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "comments");
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "hotcomments");
+        return 1;
+    }
+
+    Luau::SourceModule* sm = ws->frontend->getSourceModule(moduleName);
+    lua_createtable(L, 0, 2);
+    lua_createtable(L, sm ? (int)sm->commentLocations.size() : 0, 0);
+    if (sm) {
+        for (size_t i = 0; i < sm->commentLocations.size(); ++i) {
+            lua_createtable(L, 0, 2);
+            lua_pushstring(L, analysis_comment_type_to_string(sm->commentLocations[i].type));
+            lua_setfield(L, -2, "type");
+            analysis_push_location(L, sm->commentLocations[i].location);
+            lua_setfield(L, -2, "location");
+            lua_rawseti(L, -2, (int)(i + 1));
+        }
+    }
+    lua_setfield(L, -2, "comments");
+
+    lua_createtable(L, sm ? (int)sm->hotcomments.size() : 0, 0);
+    if (sm) {
+        for (size_t i = 0; i < sm->hotcomments.size(); ++i) {
+            lua_createtable(L, 0, 3);
+            lua_pushboolean(L, sm->hotcomments[i].header);
+            lua_setfield(L, -2, "header");
+            lua_pushlstring(L, sm->hotcomments[i].content.data(),
+                            sm->hotcomments[i].content.size());
+            lua_setfield(L, -2, "content");
+            analysis_push_location(L, sm->hotcomments[i].location);
+            lua_setfield(L, -2, "location");
+            lua_rawseti(L, -2, (int)(i + 1));
+        }
+    }
+    lua_setfield(L, -2, "hotcomments");
+    return 1;
+}
+
+static luaL_Reg analysisWorkspaceMethods[] = {
+    { "checkFile", analysis_workspace_checkFile },
+    { "typeAt", analysis_workspace_typeAt },
+    { "typeofModule", analysis_workspace_typeofModule },
+    { "autocomplete", analysis_workspace_autocomplete },
+    { "completionInfo", analysis_workspace_completionInfo },
+    { "hoverInfo", analysis_workspace_hoverInfo },
+    { "symbolAt", analysis_workspace_symbolAt },
+    { "definitionAt", analysis_workspace_definitionAt },
+    { "typeDefinitionAt", analysis_workspace_typeDefinitionAt },
+    { "resolveRequireAt", analysis_workspace_resolveRequireAt },
+    { "referencesAt", analysis_workspace_referencesAt },
+    { "renameInfo", analysis_workspace_renameInfo },
+    { "signatureHelp", analysis_workspace_signatureHelp },
+    { "inlayHints", analysis_workspace_inlayHints },
+    { "inlayHintFacts", analysis_workspace_inlayHintFacts },
+    { "semanticTokens", analysis_workspace_semanticTokens },
+    { "requireGraph", analysis_workspace_requireGraph },
+    { "comments", analysis_workspace_comments },
+    { "moduleName", analysis_workspace_moduleName },
+    { "modulePath", analysis_workspace_modulePath },
+    { "setSource", analysis_workspace_setSource },
+    { "clearSource", analysis_workspace_clearSource },
+    { "parseFile", analysis_workspace_parseFile },
+    { "parseFiles", analysis_workspace_parseFiles },
+    { "moduleInfo", analysis_workspace_moduleInfo },
+    { "knownModules", analysis_workspace_knownModules },
+    { "dependencies", analysis_workspace_dependencies },
+    { "dependents", analysis_workspace_dependents },
+    { "stats", analysis_workspace_stats },
+    { "clearStats", analysis_workspace_clearStats },
+    { "markDirty", analysis_workspace_markDirty },
+    { "markAllDirty", analysis_workspace_markAllDirty },
+    { "clearConfigCache", analysis_workspace_clearConfigCache },
+    { "reconfigure", analysis_workspace_reconfigure },
+    { "loadDefinitions", analysis_workspace_loadDefinitions },
+    { "replaceDefinitions", analysis_workspace_replaceDefinitions },
+    { "definitionPackages", analysis_workspace_definitionPackages },
+    { "cancelActive", analysis_workspace_cancelActive },
+    { nullptr, nullptr },
+};
+
+static udataDef analysisWorkspaceDef = {
+    .name = "AnalysisWorkspace",
+    .size = sizeof(AnalysisWorkspace),
+    .fields = nullptr,
+    .indexFallback = nullptr,
+    .newindexFallback = nullptr,
+    .metamethods = nullptr,
+    .dotcallMethods = nullptr,
+    .namecallMethods = nullptr,
+    .bothcallMethods = analysisWorkspaceMethods,
+    .destructor = analysis_workspace_dtor,
+};
+
+static udataRef* analysis_workspace_ref(lua_State* L) {
+    if (udataRef* ref = eryxUdata_getudata(L, analysisWorkspaceDef.name)) {
+        return ref;
+    }
+
+    return eryxUdata_registerudata(L, &analysisWorkspaceDef);
+}
+
+ERYX_API void eryx_luau_register_analysis_types(lua_State* L) { analysis_workspace_ref(L); }
+
+ERYX_API int eryx_luau_createWorkspace(lua_State* L) {
+    Luau::Mode mode = parse_mode_opt(L, 1, Luau::Mode::Strict);
+    std::optional<Luau::SolverMode> solverMode = parse_solver_opt(L, 1);
+    if (!solverMode) solverMode = Luau::SolverMode::New;
+    bool retainFullTypeGraphs = false;
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "retainFullTypeGraphs");
+        if (lua_isboolean(L, -1)) retainFullTypeGraphs = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+
+    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
+
+    auto* ws = new (eryxUdata_pushudata(L, analysis_workspace_ref(L))) AnalysisWorkspace;
+    ws->mode = mode;
+    ws->solverMode = solverMode;
+    ws->checkOptions.retainFullTypeGraphs = retainFullTypeGraphs;
+    ws->checkOptions.runLintChecks = true;
+    ws->fileResolver.mainModule = "=workspace";
+    ws->configResolver.L = L;
+    ws->configResolver.defaultMode = mode;
+
+    if (solverMode) {
+        ws->frontend =
+            std::make_unique<Luau::Frontend>(*solverMode, (Luau::FileResolver*)&ws->fileResolver,
+                                             &ws->configResolver, ws->checkOptions);
+    } else {
+        ws->frontend = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&ws->fileResolver,
+                                                        &ws->configResolver, ws->checkOptions);
+    }
+
+    Luau::registerBuiltinGlobals(*ws->frontend, ws->frontend->globals);
+    Luau::freeze(ws->frontend->globals.globalTypes);
+    collect_definitions_opt(L, 1, ws->definitions);
+    for (const auto& [name, source] : ws->definitions) {
+        AnalysisLoadedDefinition state;
+        load_workspace_definition(*ws->frontend, source, name, &state);
+        ws->loadedDefinitions.push_back(std::move(state));
+    }
+
+    return 1;
+}
+// static Luau::Frontend typecheck(const char* source, const char* fileName, bool annotate) {
+//     return frontend;
+// }
+
+// ---------------------------------------------------------------------------
+// eryx_luau_check(L)   –   lua_CFunction
+//
+// Args:  (source: string [, options: {mode?, annotate?}])
+// Returns: { errors: {...}, annotated?: string }
+// ---------------------------------------------------------------------------
+ERYX_API int eryx_luau_check(lua_State* L) {
+    size_t srcLen = 0;
+    const char* src = luaL_checklstring(L, 1, &srcLen);
+
+    Luau::Mode mode = Luau::Mode::Nonstrict;
+    bool annotate = false;
+    bool accumulateNested = true;
+
+    const char* filePath = nullptr;
+    size_t filePathLen = 0;
+    std::optional<Luau::SolverMode> solverMode = std::nullopt;
+
+    if (lua_istable(L, 2)) {
+        mode = parse_mode_opt(L, 2, mode);
+        solverMode = parse_solver_opt(L, 2);
+        lua_getfield(L, 2, "annotate");
+        if (lua_isboolean(L, -1)) annotate = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        accumulateNested = parse_accumulate_nested_opt(L, 2, accumulateNested);
+        read_file_path_opt(L, 2, filePath, filePathLen);
+    }
+
+    std::string canonicalMainModule;
+    if (filePath)
+        canonicalMainModule = analysis_canonical_file_path(std::string_view(filePath, filePathLen));
+    const char* mainModule = filePath ? canonicalMainModule.c_str() : "=main";
+
+    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
+
+    AnalysisCancellationScope cancellation;
+
+    // Configure type checker
+    Luau::FrontendOptions frontendOptions;
+    frontendOptions.retainFullTypeGraphs = annotate;
+    frontendOptions.runLintChecks = true;
+    cancellation.apply(frontendOptions);
+
+    EryxFileResolver fileResolver;
+    fileResolver.mainSource = src;
+    fileResolver.mainModule = mainModule;
+    EryxConfigResolver configResolver;
+    configResolver.L = L;
+    configResolver.defaultMode = mode;
+
+    // TODO: Why do we need that cast?
+    std::unique_ptr<Luau::Frontend> frontendPtr;
+    if (solverMode)
+        frontendPtr = std::make_unique<Luau::Frontend>(
+            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
+    else
+        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
+                                                       &configResolver, frontendOptions);
+    Luau::Frontend& frontend = *frontendPtr;
+
+    Luau::registerBuiltinGlobals(frontend, frontend.globals);
+    Luau::freeze(frontend.globals.globalTypes);
+
+    // Load optional definition files
+    load_definitions_opt(L, 2, frontend);
+
+    // Run a type check
+    Luau::CheckResult cr;
+    std::string crashMessage;
+    bool checkOk = analysis_safe_check(frontend, mainModule, frontendOptions, accumulateNested, cr,
+                                       crashMessage);
+    analysis_throw_if_cancelled(L, cancellation);
+    analysis_push_check_result(L, frontend, mainModule, cr, checkOk, crashMessage, annotate);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// eryx_luau_typeAt(L)   –   lua_CFunction
+//
+// Args:  (source: string, line: number, column: number [, options: {mode?}])
+// Returns: string?
+// ---------------------------------------------------------------------------
+ERYX_API int eryx_luau_typeAt(lua_State* L) {
+    size_t srcLen = 0;
+    const char* src = luaL_checklstring(L, 1, &srcLen);
+    int line = (int)luaL_checkinteger(L, 2);
+    int col = (int)luaL_checkinteger(L, 3);
+
+    Luau::Mode mode = parse_mode_opt(L, 4, Luau::Mode::Strict);
+    bool detailed = false;
+    std::optional<Luau::SolverMode> solverMode = std::nullopt;
+    if (lua_istable(L, 4)) {
+        solverMode = parse_solver_opt(L, 4);
+        lua_getfield(L, 4, "detailed");
+        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+    const char* filePath = nullptr;
+    size_t filePathLen = 0;
+    read_file_path_opt(L, 4, filePath, filePathLen);
+
+    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
+
+    std::string canonicalMainModule;
+    if (filePath)
+        canonicalMainModule = analysis_canonical_file_path(std::string_view(filePath, filePathLen));
+    const char* mainModule = filePath ? canonicalMainModule.c_str() : "=main";
+
+    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
+
+    AnalysisCancellationScope cancellation;
+
+    // Configure type checker
+    Luau::FrontendOptions frontendOptions;
+    frontendOptions.retainFullTypeGraphs = true;
+    frontendOptions.runLintChecks = true;
+    cancellation.apply(frontendOptions);
+
+    EryxFileResolver fileResolver;
+    fileResolver.mainSource = src;
+    fileResolver.mainModule = mainModule;
+    EryxConfigResolver configResolver;
+    configResolver.L = L;
+    configResolver.defaultMode = mode;
+
+    // TODO: Why do we need that cast?
+    std::unique_ptr<Luau::Frontend> frontendPtr;
+    if (solverMode)
+        frontendPtr = std::make_unique<Luau::Frontend>(
+            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
+    else
+        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
+                                                       &configResolver, frontendOptions);
+    Luau::Frontend& frontend = *frontendPtr;
+
+    Luau::registerBuiltinGlobals(frontend, frontend.globals);
+    Luau::freeze(frontend.globals.globalTypes);
+
+    load_definitions_opt(L, 4, frontend);
+    std::string typeAtCrash;
+    if (!analysis_safe_check(frontend, mainModule, frontendOptions, typeAtCrash)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        lua_pushnil(L);
+        return 1;
+    }
+    analysis_throw_if_cancelled(L, cancellation);
+
+    Luau::SourceModule* sm = frontend.getSourceModule(mainModule);
+    Luau::ModulePtr m = frontend.moduleResolver.getModule(mainModule);
+
+    if (!sm || !m) {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    if (analysis_push_type_at_from_checked_module(L, *m, *sm, pos, detailed)) return 1;
+
+    lua_pushnil(L);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// eryx_luau_autocomplete(L)   –   lua_CFunction
+//
+// Args:  (source: string, line: number, column: number [, options: {mode?}])
+// Returns: { context: string, entries: { [name]: {...} } }
+// ---------------------------------------------------------------------------
+ERYX_API int eryx_luau_autocomplete(lua_State* L) {
+    size_t srcLen = 0;
+    const char* src = luaL_checklstring(L, 1, &srcLen);
+    int line = (int)luaL_checkinteger(L, 2);
+    int col = (int)luaL_checkinteger(L, 3);
+
+    Luau::Mode mode = parse_mode_opt(L, 4, Luau::Mode::Strict);
+    bool detailed = false;
+    std::optional<Luau::SolverMode> solverMode = std::nullopt;
+    if (lua_istable(L, 4)) {
+        solverMode = parse_solver_opt(L, 4);
+        lua_getfield(L, 4, "detailed");
+        if (lua_isboolean(L, -1)) detailed = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+    const char* filePath = nullptr;
+    size_t filePathLen = 0;
+    read_file_path_opt(L, 4, filePath, filePathLen);
+
+    Luau::Position pos{ (unsigned)(line - 1), (unsigned)(col - 1) };
+
+    std::string canonicalMainModule;
+    if (filePath)
+        canonicalMainModule = analysis_canonical_file_path(std::string_view(filePath, filePathLen));
+    const char* mainModule = filePath ? canonicalMainModule.c_str() : "=main";
+
+    if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
+
+    AnalysisCancellationScope cancellation;
+
+    // Configure type checker
+    Luau::FrontendOptions frontendOptions;
+    frontendOptions.retainFullTypeGraphs = true;
+    frontendOptions.runLintChecks = true;
+    cancellation.apply(frontendOptions);
+
+    EryxFileResolver fileResolver;
+    fileResolver.mainSource = src;
+    fileResolver.mainModule = mainModule;
+    EryxConfigResolver configResolver;
+    configResolver.L = L;
+    configResolver.defaultMode = mode;
+
+    // TODO: Why do we need that cast?
+    std::unique_ptr<Luau::Frontend> frontendPtr;
+    if (solverMode)
+        frontendPtr = std::make_unique<Luau::Frontend>(
+            *solverMode, (Luau::FileResolver*)&fileResolver, &configResolver, frontendOptions);
+    else
+        frontendPtr = std::make_unique<Luau::Frontend>((Luau::FileResolver*)&fileResolver,
+                                                       &configResolver, frontendOptions);
+    Luau::Frontend& frontend = *frontendPtr;
+
+    Luau::registerBuiltinGlobals(frontend, frontend.globals);
+    Luau::freeze(frontend.globals.globalTypes);
+    Luau::freeze(frontend.globalsForAutocomplete.globalTypes);
+
+    // Run autocomplete type check
+    load_definitions_opt(L, 4, frontend);
+    Luau::FrontendOptions acOpts = frontendOptions;
+    acOpts.forAutocomplete = true;
+    std::string acCrash;
+    if (!analysis_safe_check(frontend, mainModule, acOpts, acCrash)) {
+        analysis_throw_if_cancelled(L, cancellation);
+        lua_createtable(L, 0, 2);
+        lua_pushstring(L, "Unknown");
+        lua_setfield(L, -2, "context");
+        lua_createtable(L, 0, 0);
+        lua_setfield(L, -2, "entries");
+        return 1;
+    }
+    analysis_throw_if_cancelled(L, cancellation);
+
+    Luau::AutocompleteResult acResult = Luau::autocomplete(frontend, mainModule, pos, nullptr);
+    analysis_push_autocomplete_result(L, acResult, detailed);
     return 1;
 }
 
@@ -2177,15 +4672,19 @@ ERYX_API int eryx_luau_typeofModule(lua_State* L) {
     size_t filePathLen = 0;
     read_file_path_opt(L, 2, filePath, filePathLen);
 
-    const char* mainModule = filePath ? filePath : "=main";
+    std::string canonicalMainModule;
+    if (filePath)
+        canonicalMainModule = analysis_canonical_file_path(std::string_view(filePath, filePathLen));
+    const char* mainModule = filePath ? canonicalMainModule.c_str() : "=main";
 
-    eryx_enable_all_luau_flags();
     if (solverMode && *solverMode == Luau::SolverMode::New) analysis_apply_new_solver_flags();
-    eryx_apply_user_flags_opt(L, 2);
+
+    AnalysisCancellationScope cancellation;
 
     Luau::FrontendOptions frontendOptions;
     frontendOptions.retainFullTypeGraphs = detailed;
     frontendOptions.runLintChecks = true;
+    cancellation.apply(frontendOptions);
 
     EryxFileResolver fileResolver;
     fileResolver.mainSource = src;
@@ -2208,37 +4707,16 @@ ERYX_API int eryx_luau_typeofModule(lua_State* L) {
 
     load_definitions_opt(L, 2, frontend);
     std::string crashMessage;
-    if (!analysis_safe_check(frontend, mainModule, crashMessage)) {
+    if (!analysis_safe_check(frontend, mainModule, frontendOptions, crashMessage)) {
+        analysis_throw_if_cancelled(L, cancellation);
         lua_pushnil(L);
         return 1;
     }
+    analysis_throw_if_cancelled(L, cancellation);
 
     Luau::ModulePtr m = frontend.moduleResolver.getModule(mainModule);
-    if (!m || !m->returnType) {
+    if (!analysis_push_typeof_module_result(L, frontend, m, detailed)) {
         lua_pushnil(L);
-        return 1;
-    }
-
-    Luau::ToStringOptions o = analysis_type_to_string_options();
-    std::string s = Luau::toString(m->returnType, o);
-
-    if (detailed) {
-        lua_createtable(L, 0, 4);
-        lua_pushlstring(L, s.data(), s.size());
-        lua_setfield(L, -2, "display");
-        lua_pushstring(L, "Module");
-        lua_setfield(L, -2, "source");
-        AnalysisTypeSerdeCtx ctx;
-        analysis_push_typepack_id(L, m->returnType, ctx, 0);
-        lua_setfield(L, -2, "typePack");
-
-        std::string moduleName = frontend.fileResolver->getHumanReadableModuleName(m->name);
-        if (!moduleName.empty()) {
-            lua_pushlstring(L, moduleName.data(), moduleName.size());
-            lua_setfield(L, -2, "moduleName");
-        }
-    } else {
-        lua_pushlstring(L, s.data(), s.size());
     }
 
     return 1;
@@ -2320,7 +4798,6 @@ ERYX_API lua_State* eryx_initialise_environment(const char* sourceFilename) {
     eryxUdata_initialiseEnvironment(L);
 
     // Register our custom print
-    // TODO: Bring this back once it's not bugged to all hell
     lua_pushcfunction(L, eryx_lua_print, "print");
     lua_setglobal(L, "print");
 

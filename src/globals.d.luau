@@ -147,3 +147,17 @@ declare unicode: {
 	len: (source: UnicodeText) -> number,
 	sub: (source: UnicodeText, first: number, last: number?) -> UnicodeString,
 }
+
+export type ExceptionFrame = {
+	source: string,
+	shortSrc: string,
+	line: number,
+	functionName: string,
+}
+export type ExceptionType = "runtime" | "assert" | "thrown" | "syntax" | "require" | "user" | "interrupt" | "system exit"
+declare extern type Exception with
+	message: string
+	data: any?
+	type: ExceptionType
+	traceback: { ExceptionFrame }
+end

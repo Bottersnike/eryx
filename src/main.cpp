@@ -537,6 +537,10 @@ RunState eryx_run_to_completion(EryxRuntimeHost* host) {
                 if (exception && strcmp(exception->type, ETYPE_SYSTEM_EXIT) == 0) {
                     return RunState{ 2, (int)(intptr_t)(exception->extra) };
                 }
+                if (exception && strcmp(exception->type, ETYPE_INTERRUPT) == 0) {
+                    eryx_print_error(runningLua, -1);
+                    return RunState{ 2, 130 };
+                }
 
                 eryx_print_error(runningLua, -1);
             } else {

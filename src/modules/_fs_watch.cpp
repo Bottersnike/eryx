@@ -28,6 +28,8 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -103,6 +105,65 @@ struct WatchHandle {
         }
     }
 };
+
+static void stop_watcher(WatchHandle* wh);
+
+static std::mutex g_watchersMutex;
+static std::unordered_map<EryxRuntime*, std::unordered_set<WatchHandle*>> g_watchersByRuntime;
+static std::unordered_set<EryxRuntime*> g_interruptRegisteredRuntimes;
+
+static void fswatch_interrupt_all(EryxRuntime* rt, void*) {
+    if (!rt) return;
+
+    std::vector<WatchHandle*> watchers;
+    {
+        std::lock_guard<std::mutex> lock(g_watchersMutex);
+        auto it = g_watchersByRuntime.find(rt);
+        if (it == g_watchersByRuntime.end()) return;
+        watchers.assign(it->second.begin(), it->second.end());
+    }
+
+    for (WatchHandle* wh : watchers) {
+        stop_watcher(wh);
+    }
+}
+
+static void register_watcher(WatchHandle* wh) {
+    if (!wh || !wh->rt) return;
+
+    bool shouldRegisterInterrupt = false;
+    {
+        std::lock_guard<std::mutex> lock(g_watchersMutex);
+        g_watchersByRuntime[wh->rt].insert(wh);
+        shouldRegisterInterrupt = g_interruptRegisteredRuntimes.insert(wh->rt).second;
+    }
+
+    if (shouldRegisterInterrupt) {
+        eryx_register_interrupt_callback(wh->rt, fswatch_interrupt_all, nullptr);
+    }
+}
+
+static void unregister_watcher(WatchHandle* wh) {
+    if (!wh || !wh->rt) return;
+
+    EryxRuntime* rt = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_watchersMutex);
+        auto it = g_watchersByRuntime.find(wh->rt);
+        if (it == g_watchersByRuntime.end()) return;
+
+        it->second.erase(wh);
+        if (it->second.empty()) {
+            rt = wh->rt;
+            g_watchersByRuntime.erase(it);
+            g_interruptRegisteredRuntimes.erase(rt);
+        }
+    }
+
+    if (rt) {
+        eryx_unregister_interrupt_callback(rt, fswatch_interrupt_all, nullptr);
+    }
+}
 
 static std::string path_to_utf8(const std::filesystem::path& path) {
     return path.lexically_normal().generic_string();
@@ -423,6 +484,7 @@ static int ref_value_on_main(lua_State* L, lua_State* GL, int index) {
 
 static void stop_watcher(WatchHandle* wh) {
     if (!wh->active.exchange(false)) return;
+    unregister_watcher(wh);
 
     if (wh->backend) {
         wh->backend->stop();
@@ -494,6 +556,8 @@ static void watchhandle_dtor(lua_State* L, void* ud) {
     auto* wh = (WatchHandle*)ud;
 
     if (wh->active.exchange(false)) {
+        unregister_watcher(wh);
+
         if (wh->backend) {
             wh->backend->stop();
             wh->backend.reset();
@@ -556,6 +620,7 @@ static int fswatch_create(lua_State* L) {
     }
 
     wh->active = true;
+    register_watcher(wh);
 
     wh->selfRef = ref_value_on_main(L, rt->GL, -1);
 

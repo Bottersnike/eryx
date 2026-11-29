@@ -1,0 +1,7 @@
+[eryx]
+manifest-version = 1
+
+[eryx.project]
+name = "jsonrpc"
+version = "0.0.1"
+source-root = "src"

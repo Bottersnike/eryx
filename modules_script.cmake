@@ -201,6 +201,7 @@ add_luau_script_module(logging/
 add_luau_script_module(schema/
     src/modules/schema/init.luau
     src/modules/schema/anyOf.luau
+    src/modules/schema/any.luau
     src/modules/schema/array.luau
     src/modules/schema/boolean.luau
     src/modules/schema/literal.luau

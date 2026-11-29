@@ -114,9 +114,17 @@ export type DecodeOptions = {
 	read json5Whitespace: boolean?,
 	--- Allow JSON5 string escapes such as \xNN, \v, and \0.
 	read json5Escapes: boolean?,
+
+	--- Retains `null` in JSON documents as a sentinel `json.null` instead of `nil`
+	read retainNull: boolean?,
 }
 
 local function encodeValue(v: any, opts: EncodeOptions, depth: number, buf: { string })
+	if v == json.null then
+		table.insert(buf, "null")
+		return
+	end
+
 	local pretty = opts.pretty or false
 	local indentStr = opts.indent or "  "
 	local sortKeys = opts.sortKeys or false
@@ -863,7 +871,7 @@ parseValue = function(s: string, pos: number, options: DecodeOptions?): (any, nu
 	elseif b == 0x6E then
 		-- null
 		if string.sub(s, pos, pos + 3) == "null" then
-			return nil, pos + 4
+			return (if options and options.retainNull then json.null else nil), pos + 4
 		end
 		error("Invalid value at position " .. tostring(pos))
 	elseif
@@ -919,7 +927,7 @@ end
 	print(json.encode(t))  -- "[1,null,3]"
 	```
 ]=]
--- json.null = newproxy(false)
+json.null = newproxy(false)
 
 --[=[
 	A Luau table with 0 entries could be a json object (`{}`) or a JSON

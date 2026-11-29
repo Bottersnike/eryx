@@ -264,6 +264,7 @@ local repo: types.Source = {
 		if not version then
 			version = chooseRepositoryVersion(ctx, requirement.repository, requirement.key, requirement.range)
 		end
+		assert(version)
 
 		local resolved: types.Requirement = {
 			type = "repository",
@@ -297,7 +298,8 @@ local repo: types.Source = {
 		addPlanEdge(ctx, parent, requirement.name, node.id)
 
 		if #node.dependencies == 0 and not ctx.resolving[node.id] then
-			local manifest = getManifestFromRepository(requirement.repository, requirement.key, version)
+			local manifest =
+				getManifestFromRepository(requirement.repository, requirement.key, version :: semver.Version)
 			if manifest then
 				local nodeRequirement = node.requirement :: any
 				nodeRequirement.sourceRoot = manifest.project.sourceRoot

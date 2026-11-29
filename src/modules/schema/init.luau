@@ -235,6 +235,7 @@ local struct = require("@self/struct")
 local optional = require("@self/optional")
 local anyOf = require("@self/anyOf")
 local map = require("@self/map")
+local any = require("@self/any")
 
 local schema = {}
 
@@ -247,5 +248,21 @@ schema.table = struct.table
 schema.optional = optional.optional
 schema.anyOf = anyOf.anyOf
 schema.map = map.map
+schema.any = any.any
+
+export type function backingType(ty: type)
+	if ty.tag == "union" then
+		ty = ty:components()[1]
+	end
+	if ty.tag == "intersection" then
+		ty = ty:components()[1]
+	end
+	assert(ty.tag == "table")
+	local _type = ty:readproperty(types.singleton("_type"))
+	assert(_type and _type.tag == "table")
+	local inhabits = _type:readproperty(types.singleton("inhabits"))
+	assert(inhabits)
+	return inhabits
+end
 
 return table.freeze(schema)

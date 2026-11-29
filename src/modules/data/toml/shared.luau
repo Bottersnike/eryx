@@ -202,7 +202,7 @@ function shared.parseIntegerToken(token: string, kind: string?): number
 		if string.find(value, "_", 1, true) == nil then
 			return value
 		end
-		return string.gsub(value, "_", "")
+		return (string.gsub(value, "_", ""))
 	end
 
 	if kind == "hex" or (kind == nil and shared.HEX_INT_RE:isMatch(token)) then

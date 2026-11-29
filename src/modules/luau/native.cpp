@@ -2160,9 +2160,6 @@ static int l_parse(lua_State* L) {
     size_t srcLen = 0;
     const char* src = luaL_checklstring(L, 1, &srcLen);
 
-    eryx_enable_all_luau_flags();
-    eryx_apply_user_flags_opt(L, 2);
-
     bool collectComments = read_collect_comments_option(L, 2);
 
     Luau::Allocator allocator;
@@ -2198,9 +2195,6 @@ static int l_parse(lua_State* L) {
 static int l_parseExpr(lua_State* L) {
     size_t srcLen = 0;
     const char* src = luaL_checklstring(L, 1, &srcLen);
-
-    eryx_enable_all_luau_flags();
-    eryx_apply_user_flags_opt(L, 2);
 
     bool collectComments = read_collect_comments_option(L, 2);
 
@@ -2264,9 +2258,6 @@ static int l_compile(lua_State* L) {
     size_t srcLen = 0;
     const char* src = luaL_checklstring(L, 1, &srcLen);
 
-    eryx_enable_all_luau_flags();
-    eryx_apply_user_flags_opt(L, 2);
-
     Luau::CompileOptions opts;
     if (lua_istable(L, 2)) {
         lua_getfield(L, 2, "optimizationLevel");
@@ -2303,11 +2294,7 @@ static int l_load(lua_State* L) {
     size_t dataLen = 0;
     const char* data = luaL_checklstring(L, 1, &dataLen);
     // Accepts (source, chunkname?, options?) or (source, options?) if arg 2 is a table.
-    int optIdx = lua_istable(L, 2) ? 2 : 3;
     const char* chunkname = lua_istable(L, 2) ? "=load" : luaL_optstring(L, 2, "=load");
-
-    eryx_enable_all_luau_flags();
-    eryx_apply_user_flags_opt(L, optIdx);
 
     std::string bytecode;
     bool isBytecode = (dataLen > 0 && (unsigned char)data[0] <= LBC_VERSION_MAX);
@@ -2392,9 +2379,6 @@ static int l_load(lua_State* L) {
 static int l_disassemble(lua_State* L) {
     size_t srcLen = 0;
     const char* src = luaL_checklstring(L, 1, &srcLen);
-
-    eryx_enable_all_luau_flags();
-    eryx_apply_user_flags_opt(L, 2);
 
     uint32_t dumpFlags = Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Source |
                          Luau::BytecodeBuilder::Dump_Lines;
@@ -2659,8 +2643,8 @@ static int l_parseLuaurc(lua_State* L) {
 // ---------------------------------------------------------------------------
 // Module entry point
 //
-// check / typeAt / autocomplete / typeofModule are implemented in LuauShared (_wrapper_lib)
-// because they depend on Luau.Analysis which requires the VM.
+// check / typeAt / autocomplete / typeofModule / workspaces are implemented in LuauShared
+// (_wrapper_lib) because they depend on Luau.Analysis which requires the VM.
 // ---------------------------------------------------------------------------
 static void register_module(lua_State* L, const luaL_Reg* funcs) {
     lua_createtable(L, 0, 8);
@@ -2690,6 +2674,7 @@ static const luaL_Reg analysis_funcs[] = {
     { "typeAt", eryx_luau_typeAt },
     { "autocomplete", eryx_luau_autocomplete },
     { "typeofModule", eryx_luau_typeofModule },
+    { "createWorkspace", eryx_luau_createWorkspace },
     { "resolve", l_resolve },
     { "getconfig", l_config },
     { "parseLuaurc", l_parseLuaurc },
@@ -2707,6 +2692,7 @@ int eryx_luau_open_vm_native(lua_State* L) {
 }
 
 int eryx_luau_open_analysis_native(lua_State* L) {
+    eryx_luau_register_analysis_types(L);
     register_module(L, analysis_funcs);
     return 1;
 }

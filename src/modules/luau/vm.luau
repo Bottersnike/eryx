@@ -28,14 +28,9 @@ export type CompileOptions = {
 	coverageLevel: number?,
 	--- Type info annotation level (0-1). When 1, tags locals and upvalues with type info for native codegen. Default is 0.
 	typeInfoLevel: number?,
-	--- Luau fast-flag overrides applied before compilation. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
 }
 
-export type LoadOptions = {
-	--- Luau fast-flag overrides applied before loading/compiling. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
-}
+export type LoadOptions = {}
 
 export type DisassembleOptions = {
 	--- Optimization level used when compiling before disassembly (0-2). Default is 1.
@@ -48,8 +43,6 @@ export type DisassembleOptions = {
 	showRemarks: boolean?,
 	--- If true, include type annotation info for tagged locals in the listing.
 	showTypes: boolean?,
-	--- Luau fast-flag overrides applied before compilation. Values may be booleans, numbers, or their string representations.
-	flags: { [string]: boolean | number | string }?,
 }
 
 local vm = {}
@@ -92,7 +85,7 @@ end
 
 	@param sourceOrBytecode Luau source code or compiled bytecode.
 	@param chunkname Optional name for the chunk (shown in errors/stack traces, defaults to `"=load"`). May be omitted when passing options.
-	@param options Optional load options (e.g. fast-flag overrides).
+	@param options Optional load options.
 	@return (...any) -> ...any -- The loaded function.
 ]=]
 function vm.load(sourceOrBytecode: string, chunkname: string?, options: LoadOptions?): (...any) -> ...any

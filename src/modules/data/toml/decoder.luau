@@ -640,11 +640,11 @@ local function parseArray(parser: Parser): { any }
 			parserError(parser, "unterminated array")
 		elseif nextByte == 0x5D then
 			consume(parser)
-			return value
+			return value :: any
 		end
 
 		count += 1
-		value[count] = parseValue(parser)
+		(value :: any)[count] = parseValue(parser)
 		skipWhitespaceAndComments(parser)
 		local sep = peek(parser)
 		if sep == 0x2C then

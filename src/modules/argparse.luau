@@ -1168,6 +1168,7 @@ function Parser.parse(self: Parser, arguments: { string }?, exitOnError: boolean
 				local opt = findOptionByLong(self, key)
 				if not opt then
 					fail(`Unknown option '--{key}'`)
+					assert(false)
 				end
 				i = consumeOptionValues(opt, value, i)
 			else
@@ -1180,6 +1181,7 @@ function Parser.parse(self: Parser, arguments: { string }?, exitOnError: boolean
 					local opt = findOptionByLong(self, body)
 					if not opt then
 						fail(`Unknown flag or option '--{body}'`)
+						assert(false)
 					end
 					i = consumeOptionValues(opt, nil, i)
 				end

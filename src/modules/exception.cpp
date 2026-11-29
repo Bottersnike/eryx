@@ -11,15 +11,16 @@ static const LuauModuleInfo INFO = {
 LUAU_MODULE_INFO()
 
 int exception_new(lua_State* L) {
-    const char* message = luaL_checkstring(L, 1);
+    luaL_checktype(L, 1, LUA_TSTRING);
+    const char* message = lua_tostring(L, 1);
+    LuaException* parent = eryx_get_exception(L, 2);
 
     LuaException* exception = eryx_exception_push_userdata(L);
     exception->type = ETYPE_USER;
     exception->message = message;
 
-    LuaException* e = eryx_get_exception(L, 2);
-    if (e) {
-        exception->parent = eryx_copy_exception(e);
+    if (parent) {
+        exception->parent = eryx_copy_exception(parent);
     }
 
     // Traceback will be populated at the time we call error()
@@ -48,6 +49,8 @@ LUAU_MODULE_EXPORT int luauopen_exception(lua_State* L) {
     lua_setfield(L, -2, "format");
     lua_pushcfunction(L, exception_isInterrupt, "isInterrupt");
     lua_setfield(L, -2, "isInterrupt");
+    eryx_exception_push_catch(L);
+    lua_setfield(L, -2, "catch");
 
     lua_setreadonly(L, -1, true);
     return 1;

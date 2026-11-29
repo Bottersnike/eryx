@@ -1,6 +1,7 @@
 local fs = require("@eryx/fs")
 local os = require("@eryx/os")
 local path = require("@eryx/path")
+local packageTypes = require("@eryx/package/types")
 local lockfile = require("@eryx/package/lockfile")
 local project = require("@eryx/project")
 local stdio = require("@eryx/stdio")
@@ -44,7 +45,7 @@ local function writeln(text: string)
 	stdio.writeSync(text .. "\n")
 end
 
-local function fail(message: string): never
+local function fail(message: string): ()
 	stdio.writeerrSync(message .. "\n")
 	os.exit(1)
 end
@@ -97,22 +98,25 @@ local function parseRuntimeCli(arguments: { string }, startIndex: number): Parse
 			i += 1
 			if i > #arguments then
 				fail("--flag requires an argument (Name=value)")
+				assert(false)
 			end
 			local nameValue = arguments[i]
 			local eq = nameValue:find("=", 1, true)
 			if not eq then
 				fail(`--flag argument must be in the form Name=value, got: {nameValue}`)
+				assert(false)
 			end
 			if not options.flags then
 				options.flags = {}
 			end
-			options.flags[nameValue:sub(1, eq - 1)] = nameValue:sub(eq + 1)
+			(options.flags :: any)[nameValue:sub(1, eq - 1)] = nameValue:sub(eq + 1)
 			i += 1
 			continue
 		end
 
 		if arg:sub(1, 2) == "-O" then
 			fail(`Unsupported optimization level '{arg}' (expected -O0, -O1, or -O2)`)
+			assert(false)
 		end
 
 		break
@@ -231,7 +235,7 @@ local function projectRoot(doc: project.ManifestDocument): string
 	return doc.root or tostring(os.cwd())
 end
 
-local function packageRootForDirectDependency(root: string, lock: any, alias: string): string?
+local function packageRootForDirectDependency(root: string, lock: packageTypes.LockFile?, alias: string): string?
 	if not lock then
 		return nil
 	end
@@ -472,6 +476,7 @@ local doc = project.loadNearest()
 if parsedRunCli.helpScripts then
 	if not doc then
 		fail("No project found and there are no scripts to list")
+		assert(false)
 	end
 	printAvailableScripts(doc)
 	os.exit(0)

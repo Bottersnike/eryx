@@ -24,8 +24,8 @@ local workspaceSource: types.Source = {
 		requirements: { types.Requirement },
 		visiting: types.Visiting,
 		allowLocal: boolean,
-		recurse: types.CollectRecursion,
-		workspace: project.Workspace?
+		workspace: project.Workspace?,
+		recurse: types.CollectRecursion
 	)
 		if workspace == nil then
 			error(`Internal error: missing workspace overrides while resolving {name}`)

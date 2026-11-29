@@ -318,6 +318,8 @@ local function manifestMatchesLock(
 	local manifestDeps = groups.regular
 	local manifestDevDeps = groups.dev
 
+	assert(prj.root)
+
 	if countDependencies(manifestDeps) ~= #lock.roots then
 		return false
 	end

@@ -14,3 +14,4 @@ eryxdoc = { git = "https://github.com/Bottersnike/eryx", branch = "master", subd
 [eryx.workspace]
 eryxdoc = "./packages/eryxdoc"
 markdown = "./packages/markdown"
+jsonrpc = "./packages/jsonrpc"

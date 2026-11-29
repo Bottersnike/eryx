@@ -80,7 +80,7 @@ export type InstallEdge = {
 
 export type InstallNode = {
 	id: string,
-	installName: string,
+	installName: string?,
 	requirement: Requirement,
 	dependencies: { InstallEdge },
 }

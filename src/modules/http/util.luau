@@ -42,7 +42,7 @@ function util.parseUrl(url: string): ParsedUrl
 	return {
 		scheme = parsed.scheme,
 		host = normalizeUrlHost(parsed.authority.host),
-		port = port,
+		port = port :: number,
 		path = path,
 	}
 end

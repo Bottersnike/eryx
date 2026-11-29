@@ -38,8 +38,8 @@ function dependency.collect(
 				requirements,
 				visiting,
 				allowLocal,
-				dependency.collect,
-				workspace
+				workspace,
+				dependency.collect
 			)
 			continue
 		end
@@ -56,8 +56,8 @@ function dependency.collect(
 					requirements,
 					visiting,
 					allowLocal,
-					dependency.collect,
-					workspace
+					workspace,
+					dependency.collect
 				)
 				collected = true
 				break

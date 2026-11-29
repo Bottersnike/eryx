@@ -9,11 +9,13 @@ local _, path = luau.resolve("@eryx/fs", "IM_A_BOGON_USED_TO_ENSURE_INTERNAL_MOD
 if path == "fs" then
 	print("This command is unavailable in embedded builds")
 	os.exit(1)
+	assert(false)
 end
 
 if not path then
 	print("Failed to locate Eryx modules")
 	os.exit(1)
+	assert(false)
 end
 
 local dir = fs.path.dirname(path)
@@ -37,7 +39,9 @@ if not fs.exists(".luaurc") then
 	fs.open(".luaurc", "w"):write(json.encode(newRc, { pretty = true }))
 else
 	local rcData = fs.open(".luaurc", "r"):read()
-	local ok, data = pcall(json.decode, rcData)
+	local ok, data = pcall(function()
+		return json.decode(rcData)
+	end)
 	if not ok then
 		print("Failed to parse existing .luaurc as JSON")
 		print("While .luaurc files are JSON-with-comments, this script only supports commentless JSON")

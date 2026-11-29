@@ -105,6 +105,30 @@ static bool eryx_runtime_apply_hook_result(EryxRuntimeHookResult result, bool& s
     return false;
 }
 
+static void eryx_runtime_drain_loop(uv_loop_t* loop) {
+    if (!loop) return;
+    while (uv_loop_alive(loop)) {
+        uv_run(loop, UV_RUN_DEFAULT);
+    }
+}
+
+static void eryx_runtime_pump_loop(uv_loop_t* loop) {
+    if (!loop) return;
+    uv_run(loop, UV_RUN_NOWAIT);
+}
+
+static void eryx_runtime_force_close_handles(uv_loop_t* loop) {
+    if (!loop) return;
+    uv_walk(
+        loop,
+        [](uv_handle_t* handle, void*) {
+            if (!uv_is_closing(handle)) {
+                uv_close(handle, nullptr);
+            }
+        },
+        nullptr);
+}
+
 ERYX_API bool eryx_runtime_host_init(EryxRuntimeHost* host, const char* sourceFilename) {
     if (!host) return false;
 
@@ -130,28 +154,22 @@ ERYX_API void eryx_runtime_host_close(EryxRuntimeHost* host) {
     eryx_shutdown_runtime(host->rt);
 
     if (host->loopInitialized) {
-        while (uv_loop_alive(&host->loop)) {
-            uv_run(&host->loop, UV_RUN_DEFAULT);
-        }
-    }
-
-    if (host->GL) {
-        eryx_destroy_environment(host->GL);
-    }
-
-    if (host->loopInitialized) {
+        eryx_runtime_pump_loop(&host->loop);
         int closeStatus = uv_loop_close(&host->loop);
         if (closeStatus != 0) {
-            while (uv_loop_alive(&host->loop)) {
-                uv_run(&host->loop, UV_RUN_DEFAULT);
-            }
+            eryx_runtime_force_close_handles(&host->loop);
+            eryx_runtime_drain_loop(&host->loop);
             closeStatus = uv_loop_close(&host->loop);
             (void)closeStatus;
         }
     }
 
+    if (host->GL) {
+        eryx_destroy_environment(host->GL);
+        host->GL = nullptr;
+    }
+
     delete host->rt;
-    host->GL = nullptr;
     host->rt = nullptr;
     host->loopInitialized = false;
 }
@@ -485,6 +503,7 @@ ERYX_API EryxRuntimeRunResult eryx_runtime_run_once(EryxRuntimeHost* host, lua_S
 
     int status =
         thread.inError ? lua_resumeerror(L, nullptr) : lua_resume(L, nullptr, thread.nargs);
+    eryx_runtime_disarm_interrupt(host->rt);
     bool finished = status == LUA_OK;
 
     // A queued coroutine ref only belongs to the scheduler for this single

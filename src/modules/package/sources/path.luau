@@ -24,6 +24,7 @@ local repo: types.Source = {
 		requirements: { types.Requirement },
 		visiting: types.Visiting,
 		allowLocal: boolean,
+		workspace: project.Workspace?,
 		recurse: types.CollectRecursion
 	)
 		local dep = dep :: project.PathDependency

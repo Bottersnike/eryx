@@ -22,6 +22,7 @@ typedef struct {
 } EryxThreadInfo;
 
 typedef void (*EryxInterruptCallback)(struct EryxRuntime* rt, void* ctx);
+typedef void (*EryxVmInterruptCallback)(lua_State* L, int gc, void* ctx);
 typedef void (*EryxDebugFunctionLoadedCallback)(lua_State* L, int funcIndex, const char* chunkName,
                                                 void* ctx);
 
@@ -39,8 +40,12 @@ typedef struct EryxRuntime {
     std::unordered_map<int, uv_timer_t*> pendingTimers;  // threadRef -> timer (for cancel)
     uv_signal_t* sigint;                                 // optional signal handle for interrupt
     uv_async_t* interruptAsync;                          // cross-thread process interrupt wakeup
+    EryxRuntime* previousProcessInterruptRuntime = nullptr;
     std::vector<std::pair<EryxInterruptCallback, void*>> interruptCallbacks;
     std::atomic_bool interruptRequested = false;
+    EryxVmInterruptCallback vmInterruptCallback = nullptr;
+    void* vmInterruptContext = nullptr;
+    bool vmInterruptAlwaysArmed = false;
 
     bool hasCliArgs = false;
     std::vector<std::string> cliArgs;
@@ -83,6 +88,9 @@ static EryxRuntime* eryx_get_runtime(lua_State* L) {
 ERYX_API bool lua_codegen_isSupported();
 ERYX_API void lua_codegen_create(lua_State* L);
 ERYX_API void eryx_request_process_interrupt();
+ERYX_API void eryx_runtime_disarm_interrupt(EryxRuntime* rt);
+ERYX_API void eryx_runtime_set_vm_interrupt_callback(EryxRuntime* rt, EryxVmInterruptCallback cb,
+                                                     void* ctx, bool alwaysArmed);
 ERYX_API int eryx_configure_print(lua_State* L);
 
 ERYX_API Luau::CodeGen::CodeGenCompilationResult lua_codegen_compile(
@@ -105,6 +113,8 @@ ERYX_API int eryx_luau_check(lua_State* L);
 ERYX_API int eryx_luau_typeAt(lua_State* L);
 ERYX_API int eryx_luau_autocomplete(lua_State* L);
 ERYX_API int eryx_luau_typeofModule(lua_State* L);
+ERYX_API int eryx_luau_createWorkspace(lua_State* L);
+ERYX_API void eryx_luau_register_analysis_types(lua_State* L);
 
 ERYX_API lua_State* eryx_initialise_environment(const char* sourceFilename);
 ERYX_API void eryx_destroy_environment(lua_State* L);
@@ -170,28 +180,4 @@ static bool eryx_apply_flag_string(const char* name, const char* value) {
     long n = strtol(value, &end, 10);
     if (end != value && *end == '\0') return eryx_set_luau_flag(name, (int)n);
     return false;
-}
-
-// Reads options.flags = { Name = bool|number|string } and applies each flag.
-// optIdx is the stack index of the options table; silently does nothing if absent.
-static void eryx_apply_user_flags_opt(lua_State* L, int optIdx) {
-    if (!lua_istable(L, optIdx)) return;
-    lua_getfield(L, optIdx, "flags");
-    if (lua_istable(L, -1)) {
-        int tableIdx = lua_gettop(L);
-        lua_pushnil(L);
-        while (lua_next(L, tableIdx) != 0) {
-            if (lua_isstring(L, -2)) {
-                const char* name = lua_tostring(L, -2);
-                if (lua_isboolean(L, -1))
-                    eryx_set_luau_flag(name, lua_toboolean(L, -1) != 0);
-                else if (lua_isnumber(L, -1))
-                    eryx_set_luau_flag(name, (int)lua_tointeger(L, -1));
-                else if (lua_isstring(L, -1))
-                    eryx_apply_flag_string(name, lua_tostring(L, -1));
-            }
-            lua_pop(L, 1);
-        }
-    }
-    lua_pop(L, 1);
 }

@@ -519,7 +519,7 @@ function HttpServer.listen(self: HttpServer, callback: ((host: string, port: num
 			if typeof(client_or_err) == "Exception" and client_or_err.message == "socket closed" then
 				break
 			end
-			if self._running then
+			if self._running and typeof(client_or_err) == "Exception" then
 				print("accept error: ", client_or_err)
 				print(require("@eryx/exception").format(client_or_err))
 			end
@@ -541,7 +541,7 @@ function HttpServer.listen(self: HttpServer, callback: ((host: string, port: num
 				end)
 				if not wrap_ok or not ssl_sock then
 					pcall(function()
-						client_sock:close()
+						(client_sock :: any):close()
 					end)
 					return
 				end
@@ -558,7 +558,7 @@ function HttpServer.listen(self: HttpServer, callback: ((host: string, port: num
 				local msg = tostring(err)
 				if string.find(msg, "interrupt", 1, true) then
 					pcall(function()
-						client_sock:close()
+						(client_sock :: any):close()
 					end)
 					self:close()
 					error(err)
@@ -573,7 +573,7 @@ function HttpServer.listen(self: HttpServer, callback: ((host: string, port: num
 			-- upgraded (e.g. to WebSocket) - the new owner manages the socket.
 			if not upgraded then
 				pcall(function()
-					client_sock:close()
+					(client_sock :: any):close()
 				end)
 			end
 		end)
